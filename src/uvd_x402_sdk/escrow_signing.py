@@ -563,7 +563,8 @@ def canonical_salt(salt: Any) -> str:
     negative integer, an empty value (``""``, ``"0x"``, ``b""``), ``_`` or
     non-ASCII digits, and any other type. The message shows the first 8
     characters of a refused value only. These edges were decided for both
-    SDKs (2026-11-30); the TypeScript twin is to adopt them.
+    SDKs (2026-11-30); the TypeScript twin's ``canonicalEscrowSalt`` has
+    the same ones.
 
     Args:
         salt: the salt as the caller holds it.
