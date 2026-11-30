@@ -50,6 +50,7 @@ from uvd_x402_sdk.wallet import EnvKeyAdapter
 PUBLIC = [
     "build_escrow_pre_auth",
     "compute_escrow_nonce",
+    "canonical_salt",
     "build_lifecycle_typed_data",
     "build_lifecycle_auth",
     "lifecycle_auth_from_signature",
@@ -81,6 +82,7 @@ PUBLIC = [
 TOP_LEVEL = [
     "build_escrow_pre_auth",
     "compute_escrow_nonce",
+    "canonical_salt",
     "build_lifecycle_typed_data",
     "build_lifecycle_auth",
     "lifecycle_auth_from_signature",
@@ -117,6 +119,9 @@ SIGNATURES: dict[str, list[tuple[str, Any, Any]]] = {
         ("escrow_address", _POS, _E),
         ("payment_info_typehash", _POS, _E),
         ("payment_info", _POS, _E),
+    ],
+    "canonical_salt": [
+        ("salt", _POS, _E),
     ],
     "build_lifecycle_typed_data": [
         ("action", _POS, _E),

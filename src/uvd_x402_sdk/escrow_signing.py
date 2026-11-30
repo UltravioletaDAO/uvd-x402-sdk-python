@@ -95,7 +95,8 @@ pins the list and every signature, so a change that would break an
 importer turns a test red here first.
 
 * Signing: :func:`build_escrow_pre_auth` (the ``X-Payment-Auth`` header),
-  :func:`compute_escrow_nonce` (``AuthCaptureEscrow.getHash``), and the
+  :func:`compute_escrow_nonce` (``AuthCaptureEscrow.getHash``),
+  :func:`canonical_salt` (the one reading of ``paymentInfo.salt``), and the
   lifecycle orders (:func:`build_lifecycle_typed_data`,
   :func:`build_lifecycle_auth`, :func:`lifecycle_auth_from_signature`).
 * The signed types: ``RECEIVE_WITH_AUTHORIZATION_TYPES``,
@@ -135,6 +136,7 @@ __all__ = [
     # signing
     "build_escrow_pre_auth",
     "compute_escrow_nonce",
+    "canonical_salt",
     "build_lifecycle_typed_data",
     "build_lifecycle_auth",
     "lifecycle_auth_from_signature",
@@ -513,6 +515,106 @@ def _require_eth_libs() -> tuple[Any, Any, Any]:
     return encode, keccak, to_checksum_address
 
 
+#: The hex digits of a salt string after its ``0x``: 1 to 64, ASCII only.
+#: ``fullmatch`` (``$`` accepts a trailing newline) and never ``int(x, 16)``
+#: alone, which also takes ``_``, surrounding whitespace and a second ``0x``.
+_SALT_HEX_DIGITS = re.compile(r"[0-9a-fA-F]{1,64}")
+_SALT_LONG_HEX = re.compile(r"[0-9a-fA-F]{65,}")
+_DECIMAL_DIGITS = re.compile(r"[0-9]+")
+
+
+def _shown(value: Any) -> str:
+    """A refused salt in an error message: its first 8 characters and its length, never all of it.
+
+    A refused value may not be a salt at all (64 hex digits without ``0x`` is also what a private
+    key looks like), and error messages end up in logs.
+    """
+    text = str(int(value)) if isinstance(value, int) else value if isinstance(value, str) else ""
+    if len(text) <= 8:
+        return repr(text) if isinstance(value, str) else text
+    return f"{text[:8]!r}... ({len(text)} characters)"
+
+
+def canonical_salt(salt: Any) -> str:
+    """The escrow ``paymentInfo.salt`` in its one wire form: ``"0x"`` + 64 lowercase hex.
+
+    ``salt`` is a ``uint256`` in the PaymentInfo struct and a ``bytes32`` on the
+    facilitator's wire (x402-rs ``EscrowPaymentInfo.salt: FixedBytes<32>``,
+    which refuses a JSON number, a decimal string and a hex string that is not
+    64 digits). Every reader of the salt in this SDK goes through here
+    (:func:`compute_escrow_nonce`, :func:`build_lifecycle_typed_data`,
+    ``AdvancedEscrowClient`` and its ``PaymentInfo``, the ``batch-settlement``
+    deposit), so the nonce that is signed, the tuple sent on-chain and the JSON
+    the facilitator reads all carry the same integer.
+
+    Accepted:
+
+    * an ``int`` from 0 to ``2**256 - 1`` (never a ``bool``);
+    * ``bytes`` / ``bytearray`` of 1 to 32 bytes, big-endian, left-padded to
+      32 (an integer's padding: ``b"0x3039"`` is six raw bytes, not 0x3039);
+    * a ``str`` ``0x`` (or ``0X``) + 1 to 64 hex digits, read as ``int(s, 16)``
+      and left-padded with zeros: a short or odd-length hex is that integer.
+
+    Refused with ``ValueError``, never guessed: a ``str`` without the ``0x``
+    prefix (``"12345"`` reads as decimal to one reader and as hex to another;
+    until 0.114.0 this SDK read it both ways, so ``charge()`` signed one
+    integer and sent another), whitespace around or inside (never trimmed),
+    anything above 32 bytes (65 hex digits even with leading zeros), a
+    negative integer, an empty value (``""``, ``"0x"``, ``b""``), ``_`` or
+    non-ASCII digits, and any other type. The message shows the first 8
+    characters of a refused value only. These edges were decided for both
+    SDKs (2026-11-30); the TypeScript twin's ``canonicalEscrowSalt`` has
+    the same ones.
+
+    Args:
+        salt: the salt as the caller holds it.
+
+    Returns:
+        ``"0x"`` + 64 lowercase hex digits.
+    """
+    if isinstance(salt, bool):  # bool is an int in Python; it is never a salt
+        raise ValueError(f"paymentInfo.salt cannot be a bool: {salt!r}")
+    if isinstance(salt, int):
+        number = int(salt)  # a subclass's own __format__ never writes the wire
+        if not 0 <= number < 2**256:
+            raise ValueError(
+                f"paymentInfo.salt {_shown(number)} is outside uint256 "
+                "(0 to 2**256 - 1, 32 bytes)"
+            )
+        return "0x" + format(number, "064x")
+    if isinstance(salt, (bytes, bytearray)):
+        raw = bytes(salt)
+        if not 1 <= len(raw) <= 32:
+            raise ValueError(f"paymentInfo.salt has {len(raw)} bytes: it must have 1 to 32")
+        return "0x" + raw.rjust(32, b"\x00").hex()
+    if isinstance(salt, str):
+        if salt[:2] in ("0x", "0X"):
+            digits = salt[2:]
+            if _SALT_HEX_DIGITS.fullmatch(digits):
+                return "0x" + digits.lower().rjust(64, "0")
+            if _SALT_LONG_HEX.fullmatch(digits):
+                raise ValueError(
+                    f"paymentInfo.salt {_shown(salt)} has {len(digits)} hex digits: "
+                    "more than 32 bytes"
+                )
+            raise ValueError(
+                f"paymentInfo.salt {_shown(salt)} is not 0x + 1 to 64 hex digits"
+            )
+        if _DECIMAL_DIGITS.fullmatch(salt):
+            raise ValueError(
+                f"paymentInfo.salt {_shown(salt)} has no 0x: it is decimal to one "
+                "reader and hex to another, so it is not guessed. Pass an int for "
+                "the decimal value, or '0x' + hex."
+            )
+        raise ValueError(
+            f"paymentInfo.salt {_shown(salt)} must be '0x' + hex, an int or bytes"
+        )
+    raise ValueError(
+        f"paymentInfo.salt must be an int, bytes or a '0x' hex str, "
+        f"not {type(salt).__name__}"
+    )
+
+
 def compute_escrow_nonce(
     chain_id: int,
     escrow_address: str,
@@ -535,7 +637,11 @@ def compute_escrow_nonce(
         payment_info: paymentInfo dict exactly as serialized on the wire
             (camelCase keys: operator, receiver, token, maxAmount,
             preApprovalExpiry, authorizationExpiry, refundExpiry, minFeeBps,
-            maxFeeBps, feeReceiver, salt).
+            maxFeeBps, feeReceiver, salt). ``salt`` is read by
+            :func:`canonical_salt`: an ``int`` is its value, ``bytes`` and
+            ``0x`` hex are big-endian, and a ``str`` without ``0x`` is
+            refused (until 0.114.0 an ``int`` was read as if its decimal
+            digits were hex: ``12345`` hashed as ``0x12345``).
 
     Returns:
         32-byte hex nonce (0x-prefixed).
@@ -554,7 +660,7 @@ def compute_escrow_nonce(
         int(payment_info["minFeeBps"]),  # uint16
         int(payment_info["maxFeeBps"]),  # uint16
         to_checksum_address(payment_info["feeReceiver"]),
-        int(str(payment_info["salt"]), 16),  # uint256
+        int(canonical_salt(payment_info["salt"]), 16),  # uint256
     )
 
     typehash_bytes = bytes.fromhex(payment_info_typehash.removeprefix("0x"))
@@ -1013,17 +1119,10 @@ def _salt_to_int(salt: Any) -> int:
 
     El facilitador lo convierte con ``U256::from_be_bytes`` (types.rs:288): el
     hex del wire entra al struct firmado como ENTERO. Mandarlo como string a
-    eth-account produciria otro digest y un ``bad_signature`` mudo.
+    eth-account produciria otro digest y un ``bad_signature`` mudo. Se lee con
+    :func:`canonical_salt`, el mismo criterio que el nonce del escrow.
     """
-    if isinstance(salt, bool):  # bool es int en Python; nunca es un salt
-        raise ValueError(f"paymentInfo.salt invalido: {salt!r}")
-    if isinstance(salt, int):
-        return salt
-    if isinstance(salt, (bytes, bytearray)):
-        return int.from_bytes(bytes(salt), "big")
-    if isinstance(salt, str):
-        return int(salt, 16)
-    raise ValueError(f"paymentInfo.salt invalido: {salt!r}")
+    return int(canonical_salt(salt), 16)
 
 
 def _uint_a_str(valor: Any, campo: str) -> str:

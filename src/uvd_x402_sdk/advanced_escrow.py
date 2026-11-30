@@ -483,7 +483,11 @@ class TaskTier(str, Enum):
 # The review windows are defined ONCE, in escrow_signing, so the two escrow
 # paths in this SDK cannot drift apart again -- which is exactly how this bug
 # happened.
-from uvd_x402_sdk.escrow_signing import REFUND_WINDOW_SEC, REVIEW_WINDOW_SEC  # noqa: E402
+from uvd_x402_sdk.escrow_signing import (  # noqa: E402
+    REFUND_WINDOW_SEC,
+    REVIEW_WINDOW_SEC,
+    canonical_salt,
+)
 
 TIER_TIMINGS = {
     TaskTier.MICRO: {"pre": 3600, "auth": 7200, "refund": 86400},
@@ -495,7 +499,12 @@ TIER_TIMINGS = {
 
 @dataclass
 class PaymentInfo:
-    """PaymentInfo struct matching the on-chain PaymentOperator contract."""
+    """PaymentInfo struct matching the on-chain PaymentOperator contract.
+
+    ``salt`` takes an ``int``, ``bytes`` or ``0x`` hex and is kept as
+    :func:`~uvd_x402_sdk.escrow_signing.canonical_salt` writes it (``"0x"`` +
+    64 lowercase hex); a ``str`` without ``0x`` raises ``ValueError``.
+    """
 
     operator: str
     receiver: str
@@ -512,6 +521,9 @@ class PaymentInfo:
     def __post_init__(self):
         if not self.fee_receiver:
             self.fee_receiver = self.operator
+        # An int salt used to go out as a 78-digit JSON number, which x402-rs
+        # refuses and a JavaScript reader rounds. One form from here on.
+        self.salt = canonical_salt(self.salt)
 
 
 @dataclass
@@ -715,9 +727,9 @@ class AdvancedEscrowClient:
 
     def _compute_nonce(self, payment_info: PaymentInfo) -> str:
         """Compute the correct nonce (with PAYMENT_INFO_TYPEHASH)."""
-        salt = payment_info.salt
-        if isinstance(salt, str):
-            salt = int(salt, 16) if salt.startswith("0x") else int(salt)
+        # The same reading as _build_tuple and the wire: charge() signs this
+        # nonce and sends that tuple, so two readings revert on-chain.
+        salt = int(canonical_salt(payment_info.salt), 16)
 
         pi_tuple = (
             Web3.to_checksum_address(payment_info.operator),
@@ -815,12 +827,7 @@ class AdvancedEscrowClient:
 
     def _build_tuple(self, pi: PaymentInfo) -> tuple:
         """Build the on-chain PaymentInfo tuple."""
-        if isinstance(pi.salt, int):
-            salt_int = pi.salt
-        elif isinstance(pi.salt, str):
-            salt_int = int(pi.salt, 16) if pi.salt.startswith("0x") else int(pi.salt, 16) if all(c in "0123456789abcdefABCDEF" for c in pi.salt) else int(pi.salt)
-        else:
-            salt_int = int(pi.salt)
+        salt_int = int(canonical_salt(pi.salt), 16)
         return (
             Web3.to_checksum_address(pi.operator),
             Web3.to_checksum_address(self.payer),
@@ -880,7 +887,7 @@ class AdvancedEscrowClient:
         amount: int,
         *,
         tier: TaskTier = TaskTier.STANDARD,
-        salt: Optional[str] = None,
+        salt: Optional[Union[str, int, bytes]] = None,
         min_fee_bps: int = 0,
         max_fee_bps: int = 800,
         deadline: Optional[int] = None,
@@ -907,7 +914,9 @@ class AdvancedEscrowClient:
             receiver: Worker's wallet address
             amount: Amount in token atomic units (e.g., 5_000_000 for $5 USDC)
             tier: Task tier (determines timing parameters)
-            salt: Random salt (auto-generated if not provided)
+            salt: ``int``, ``bytes`` or ``0x`` hex, read by
+                :func:`~uvd_x402_sdk.escrow_signing.canonical_salt`. A random
+                one when it is ``None``; ``0`` is the salt 0, not "none".
             min_fee_bps: Minimum fee in basis points
             max_fee_bps: Maximum fee in basis points
             deadline: Unix ts the work is due. The release window is floored to
@@ -934,7 +943,7 @@ class AdvancedEscrowClient:
             min_fee_bps=min_fee_bps,
             max_fee_bps=max_fee_bps,
             fee_receiver=self.contracts["operator"],
-            salt=salt or ("0x" + secrets.token_hex(32)),
+            salt=("0x" + secrets.token_hex(32)) if salt is None else canonical_salt(salt),
         )
 
     def authorize(self, payment_info: PaymentInfo) -> AuthorizationResult:
@@ -973,7 +982,7 @@ class AdvancedEscrowClient:
             "minFeeBps": payment_info.min_fee_bps,
             "maxFeeBps": payment_info.max_fee_bps,
             "feeReceiver": payment_info.fee_receiver,
-            "salt": payment_info.salt,
+            "salt": canonical_salt(payment_info.salt),
         }
 
         payload = {
@@ -1013,7 +1022,7 @@ class AdvancedEscrowClient:
                     success=True,
                     transaction_hash=result.get("transaction"),
                     payment_info=payment_info,
-                    salt=payment_info.salt,
+                    salt=pi_dict["salt"],
                 )
             else:
                 return AuthorizationResult(success=False, error=result.get("errorReason"))
@@ -1131,7 +1140,9 @@ class AdvancedEscrowClient:
             "minFeeBps": pi.min_fee_bps,
             "maxFeeBps": pi.max_fee_bps,
             "feeReceiver": pi.fee_receiver,
-            "salt": pi.salt,
+            # "0x" + 64 hex even when the caller set pi.salt after construction:
+            # x402-rs reads it as FixedBytes<32> and refuses any other form.
+            "salt": canonical_salt(pi.salt),
         }
 
     def _settle_via_facilitator(
