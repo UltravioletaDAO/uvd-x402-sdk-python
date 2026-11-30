@@ -79,6 +79,7 @@ def _hex64(number: int) -> str:
 MAX = 2**256 - 1
 AB32 = "0x" + "ab" * 32
 SALT_12345 = _hex64(12345)
+BYTES_12345 = bytes(30) + bytes([0x30, 0x39])  # the bytes32 of 12345
 
 # Execution Market's frozen vector (byte copy of its shared/test-vectors/escrow-preauth.json):
 # compute_escrow_nonce(...) == expected_nonce, with the salt 0xab * 32.
@@ -100,8 +101,8 @@ ACCEPTED = [
     ("int-78-digitos", MAX, "0x" + "ff" * 32),
     ("int-77-digitos-0xab", int("ab" * 32, 16), AB32),
     ("bytes-32", bytes([0xAB]) * 32, AB32),
-    ("bytes-cortos", bytes([0x30, 0x39]), SALT_12345),
-    ("bytes-un-cero", bytes(1), _hex64(0)),
+    ("bytes-32-de-12345", BYTES_12345, SALT_12345),
+    ("bytes-32-ceros", bytes(32), _hex64(0)),
     ("bytearray", bytearray([0xAB] * 32), AB32),
     ("hexbytes", HexBytes(bytes([0xAB]) * 32), AB32),
     ("hex-corto", "0x3039", SALT_12345),
@@ -126,6 +127,9 @@ REFUSED = [
     ("hex-33-bytes-con-ceros", "0x" + "00" * 33, "more than 32 bytes"),
     ("bytes-33", bytes(33), "has 33 bytes"),
     ("bytes-vacios", b"", "has 0 bytes"),
+    ("bytes-cortos", bytes([0x30, 0x39]), "has 2 bytes"),
+    ("bytes-un-cero", bytes(1), "has 1 bytes"),
+    ("bytes-texto-ascii", b"0x3039", "has 6 bytes"),
     ("str-vacio", "", "must be '0x'"),
     ("solo-prefijo", "0x", "1 to 64 hex digits"),
     ("bool-true", True, "bool"),
@@ -185,11 +189,14 @@ def _wire(salt: Any) -> dict:
 
 
 def _nonce(salt: Any, module: ModuleType = es) -> str:
-    return module.compute_escrow_nonce(EM_CHAIN, EM_ESCROW, ESCROW_PAYMENT_INFO_TYPEHASH, _wire(salt))
+    return module.compute_escrow_nonce(
+        EM_CHAIN, EM_ESCROW, ESCROW_PAYMENT_INFO_TYPEHASH, _wire(salt)
+    )
 
 
 def _deposit_nonce_by_hand(salt_int: int) -> str:
-    return "0x" + keccak(encode(["bytes32", "uint256"], [bytes.fromhex(CHANNEL[2:]), salt_int])).hex()
+    preimage = encode(["bytes32", "uint256"], [bytes.fromhex(CHANNEL[2:]), salt_int])
+    return "0x" + keccak(preimage).hex()
 
 
 def _lifecycle_salt(salt: Any, module: ModuleType = es) -> str:
@@ -225,10 +232,36 @@ class TestTheForms:
         message = str(caught.value)
         assert "decimal" in message and "hex" in message and "int" in message
 
-    def test_a_long_refused_value_is_shown_cut(self):
+    @pytest.mark.parametrize(
+        "value, length",
+        [("ab" * 32, 64), ("0x" + "ab" * 40, 82), ("0x" + "f" * 500, 502), (str(MAX), 78)],
+        ids=["64-hex-sin-0x", "hex-de-40-bytes", "hex-de-500-digitos", "78-digitos-sin-0x"],
+    )
+    def test_a_refused_value_is_never_echoed_whole(self, value, length):
+        """64 hex without 0x is also what a private key looks like, and messages reach logs."""
         with pytest.raises(ValueError) as caught:
-            canonical_salt("0x" + "f" * 500)
-        assert len(str(caught.value)) < 200
+            canonical_salt(value)
+        message = str(caught.value)
+        assert value not in message and value[8:24] not in message
+        assert f"({length} characters)" in message
+        assert len(message) < 200
+
+    def test_an_int_out_of_range_is_shown_cut_too(self):
+        with pytest.raises(ValueError) as caught:
+            canonical_salt(2**300)
+        assert str(2**300) not in str(caught.value)
+
+    def test_an_int_subclass_cannot_write_its_own_hex(self):
+        class Loud(int):
+            def __format__(self, spec: str) -> str:
+                return "zz"
+
+        assert canonical_salt(Loud(12345)) == SALT_12345
+
+    def test_bytes_of_ascii_hex_are_not_the_integer_they_spell(self):
+        """b"0x3039" from a driver is six ASCII bytes: refused, never read as 0x3039 or as them."""
+        with pytest.raises(ValueError, match="has 6 bytes"):
+            canonical_salt(b"0x3039")
 
     def test_one_function_everywhere(self):
         assert uvd_x402_sdk.canonical_salt is es.canonical_salt
@@ -284,7 +317,9 @@ class TestOneNonce:
         """compute_escrow_nonce(2**256 - 1) raised ValueOutOfBounds until 0.114.0."""
         assert _nonce(MAX) == _nonce("0x" + "ff" * 32)
 
-    @pytest.mark.parametrize("value", ["12345", str(MAX), "ab" * 32, 2**256, -1, b""])
+    @pytest.mark.parametrize(
+        "value", ["12345", str(MAX), "ab" * 32, 2**256, -1, b"", bytes([0x30, 0x39]), b"0x3039"]
+    )
     def test_every_reader_refuses_what_canonical_salt_refuses(self, value):
         client = _client()
         with pytest.raises(ValueError):
@@ -302,10 +337,16 @@ class TestOneNonce:
         with pytest.raises(bs.BatchSettlementError):
             bs.erc3009_deposit_nonce(CHANNEL, value)
 
+    def test_the_deposit_error_names_the_deposit_salt(self):
+        with pytest.raises(bs.BatchSettlementError) as caught:
+            bs.erc3009_deposit_nonce(CHANNEL, "12345")
+        assert str(caught.value).startswith("the deposit salt ")
+        assert "paymentInfo" not in str(caught.value)
+
     @pytest.mark.parametrize(
         "value",
-        [12345, "0x3039", bytes([0x30, 0x39]), MAX, "0x" + "AB" * 32],
-        ids=["int-chico", "hex-corto", "bytes-cortos", "int-78-digitos", "mayusculas"],
+        [12345, "0x3039", BYTES_12345, MAX, "0x" + "AB" * 32],
+        ids=["int-chico", "hex-corto", "bytes-32", "int-78-digitos", "mayusculas"],
     )
     def test_charge_signs_the_nonce_of_the_tuple_it_sends(self, value):
         client = _client()
@@ -503,8 +544,8 @@ SPELLINGS_OF_12345 = [
     ("hex-corto", "0x3039"),
     ("prefijo-0X", "0X3039"),
     ("int", 12345),
-    ("bytes", bytes([0x30, 0x39])),
-    ("hexbytes", HexBytes(bytes([0x30, 0x39]))),
+    ("bytes", BYTES_12345),
+    ("hexbytes", HexBytes(BYTES_12345)),
 ]
 
 
@@ -542,7 +583,7 @@ NL = chr(10)
 def _mutant_of(
     module: ModuleType, old: str, new: str, monkeypatch: pytest.MonkeyPatch
 ) -> ModuleType:
-    """A copy of ``module`` with ``old`` replaced by ``new`` (exactly once), never written to disk."""
+    """A copy of ``module`` with ``old`` replaced by ``new`` (exactly once), never on disk."""
     source = Path(module.__file__).read_text(encoding="utf-8")
     assert source.count(old) == 1, f"mutation site not found exactly once: {old!r}"
     name = module.__name__ + "_salt_mutant"
@@ -575,14 +616,16 @@ class TestGuardMutations:
         assert m.canonical_salt(True) == _hex64(1)
 
     def test_m02_without_the_range_guard_2_to_the_256_and_minus_one_pass(self, monkeypatch):
-        m = _mutant_of(es, "if not 0 <= salt < 2**256:", "if False:", monkeypatch)
+        m = _mutant_of(es, "if not 0 <= number < 2**256:", "if False:", monkeypatch)
         assert len(m.canonical_salt(2**256)) == 67
         m.canonical_salt(-1)
 
-    def test_m03_without_the_bytes_length_guard_33_bytes_pass(self, monkeypatch):
-        m = _mutant_of(es, "if not 1 <= len(raw) <= 32:", "if False:", monkeypatch)
+    def test_m03_without_the_bytes_length_guard_short_and_long_bytes_pass(self, monkeypatch):
+        rest = NL + " " * 12 + "raise ValueError(" + NL + " " * 16 + 'f"paymentInfo.salt has'
+        m = _mutant_of(es, "if len(raw) != 32:" + rest, "if False:" + rest, monkeypatch)
         assert len(m.canonical_salt(bytes(33))) == 68
-        assert m.canonical_salt(b"") == _hex64(0)
+        assert m.canonical_salt(bytes([0x30, 0x39])) == "0x3039"
+        assert m.canonical_salt(b"0x3039") == "0x" + b"0x3039".hex()
 
     def test_m04_reading_a_bare_str_as_hex_lets_12345_through(self, monkeypatch):
         m = _mutant_of(es, 'if salt[:2] in ("0x", "0X"):', "if True:", monkeypatch)
@@ -631,17 +674,17 @@ class TestGuardMutations:
         )
         assert m.canonical_salt("0x" + "AB" * 32) == "0x" + "AB" * 32
 
-    def test_m10_without_the_bytes_padding_short_bytes_stay_short(self, monkeypatch):
-        m = _mutant_of(
-            es,
-            'return "0x" + raw.rjust(32, ',
-            'return "0x" + (lambda r, *_: r)(raw, ',
-            monkeypatch,
-        )
-        assert m.canonical_salt(bytes([0x30, 0x39])) == "0x3039"
+    def test_m10_formatting_the_subclass_lets_it_write_its_own_hex(self, monkeypatch):
+        m = _mutant_of(es, 'format(number, "064x")', 'format(salt, "064x")', monkeypatch)
+
+        class Loud(int):
+            def __format__(self, spec: str) -> str:
+                return "zz"
+
+        assert m.canonical_salt(Loud(12345)) == "0xzz"
 
     def test_m11_without_the_int_width_a_small_int_stays_short(self, monkeypatch):
-        m = _mutant_of(es, 'format(salt, "064x")', 'format(salt, "x")', monkeypatch)
+        m = _mutant_of(es, 'format(number, "064x")', 'format(number, "x")', monkeypatch)
         assert m.canonical_salt(12345) == "0x3039"
 
     def test_m12_without_the_type_guard_a_float_is_read_as_an_int(self, monkeypatch):
@@ -653,10 +696,18 @@ class TestGuardMutations:
         m = _mutant_of(es, old, new, monkeypatch)
         assert m.canonical_salt(12345.0) == SALT_12345
 
+    def test_m13_without_the_cut_a_refused_value_is_echoed_whole(self, monkeypatch):
+        m = _mutant_of(es, "    if len(text) <= 8:", "    if True:", monkeypatch)
+        with pytest.raises(ValueError) as caught:
+            m.canonical_salt("ab" * 32)
+        assert "ab" * 32 in str(caught.value)
+
     # the readers
 
     def test_r01_without_post_init_the_dataclass_keeps_an_int(self, monkeypatch):
-        m = _mutant_of(ae, "        self.salt = canonical_salt(self.salt)", "        pass", monkeypatch)
+        m = _mutant_of(
+            ae, "        self.salt = canonical_salt(self.salt)", "        pass", monkeypatch
+        )
         assert _pi(MAX, m).salt == MAX
 
     def test_r02_the_old_compute_nonce_reads_a_bare_str_as_decimal(self, monkeypatch):
@@ -728,7 +779,7 @@ class TestGuardMutations:
 
     def test_r09_the_deposit_without_the_reader_posts_a_json_number(self, monkeypatch):
         m = _mutant_of(
-            bs, "else _deposit_salt(deposit_salt)", "else deposit_salt", monkeypatch
+            bs, "salt = _deposit_salt(deposit_salt)", "salt = deposit_salt", monkeypatch
         )
         config = m.ChannelConfig(
             payer=PAYER, payer_authorizer=PAYER, receiver=EM_PI["receiver"],

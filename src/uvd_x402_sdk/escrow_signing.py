@@ -524,8 +524,15 @@ _DECIMAL_DIGITS = re.compile(r"[0-9]+")
 
 
 def _shown(value: Any) -> str:
-    text = repr(value)
-    return text if len(text) <= 90 else text[:80] + "...'"
+    """A refused salt in an error message: its first 8 characters and its length, never all of it.
+
+    A refused value may not be a salt at all (64 hex digits without ``0x`` is also what a private
+    key looks like), and error messages end up in logs.
+    """
+    text = str(int(value)) if isinstance(value, int) else value if isinstance(value, str) else ""
+    if len(text) <= 8:
+        return repr(text) if isinstance(value, str) else text
+    return f"{text[:8]!r}... ({len(text)} characters)"
 
 
 def canonical_salt(salt: Any) -> str:
@@ -543,15 +550,18 @@ def canonical_salt(salt: Any) -> str:
     Accepted:
 
     * an ``int`` from 0 to ``2**256 - 1`` (never a ``bool``);
-    * ``bytes`` / ``bytearray`` of 1 to 32 bytes, big-endian, left-padded;
-    * a ``str`` ``0x`` (or ``0X``) + 1 to 64 hex digits, left-padded with
-      zeros: a short or odd-length hex is the same integer.
+    * ``bytes`` / ``bytearray`` of exactly 32 bytes (the ``bytes32`` itself);
+    * a ``str`` ``0x`` (or ``0X``) + 1 to 64 hex digits, read as ``int(s, 16)``
+      and left-padded with zeros: a short or odd-length hex is that integer.
 
     Refused with ``ValueError``, never guessed: a ``str`` without the ``0x``
     prefix (``"12345"`` reads as decimal to one reader and as hex to another;
     until 0.114.0 this SDK read it both ways, so ``charge()`` signed one
-    integer and sent another), anything above 32 bytes, a negative integer, an
-    empty value, whitespace or ``_`` in the digits, and any other type.
+    integer and sent another), ``bytes`` of any other length (``b"0x3039"``
+    is six ASCII bytes, not 0x3039; Solidity pads a short ``bytesN`` on the
+    right, an integer pads on the left), anything above 32 bytes, a negative
+    integer, an empty value, whitespace or ``_`` in the digits, and any other
+    type. The message shows the first 8 characters of a refused value only.
 
     Args:
         salt: the salt as the caller holds it.
@@ -562,19 +572,21 @@ def canonical_salt(salt: Any) -> str:
     if isinstance(salt, bool):  # bool is an int in Python; it is never a salt
         raise ValueError(f"paymentInfo.salt cannot be a bool: {salt!r}")
     if isinstance(salt, int):
-        if not 0 <= salt < 2**256:
+        number = int(salt)  # a subclass's own __format__ never writes the wire
+        if not 0 <= number < 2**256:
             raise ValueError(
-                f"paymentInfo.salt {_shown(salt)} is outside uint256 "
+                f"paymentInfo.salt {_shown(number)} is outside uint256 "
                 "(0 to 2**256 - 1, 32 bytes)"
             )
-        return "0x" + format(salt, "064x")
+        return "0x" + format(number, "064x")
     if isinstance(salt, (bytes, bytearray)):
         raw = bytes(salt)
-        if not 1 <= len(raw) <= 32:
+        if len(raw) != 32:
             raise ValueError(
-                f"paymentInfo.salt has {len(raw)} bytes: it must have 1 to 32"
+                f"paymentInfo.salt has {len(raw)} bytes: a bytes32 has exactly 32 "
+                "(pass an int or '0x' hex for a shorter value)"
             )
-        return "0x" + raw.rjust(32, b"\x00").hex()
+        return "0x" + raw.hex()
     if isinstance(salt, str):
         if salt[:2] in ("0x", "0X"):
             digits = salt[2:]

@@ -206,23 +206,25 @@ def compute_channel_id(config: ChannelConfig, network: str) -> str:
 def _deposit_salt(value: Any) -> str:
     """The deposit's ``uint256`` salt in its one wire form, ``"0x"`` + 64 hex.
 
-    The escrow's reader (:func:`uvd_x402_sdk.escrow_signing.canonical_salt`), so a ``str`` without ``0x`` is
-    refused rather than read as decimal here and as hex there. Not the channel's ``salt``: that one is a
-    ``bytes32`` (``ChannelConfig``), and a short ``bytes32`` is not left-padded.
+    The escrow's reader (:func:`uvd_x402_sdk.escrow_signing.canonical_salt`), so a ``str``
+    without ``0x`` is refused rather than read as decimal here and as hex there. Not the
+    channel's ``salt``: that one is a ``bytes32`` (``ChannelConfig``), read by ``_bytes32``.
     """
     from .escrow_signing import canonical_salt
 
     try:
         return canonical_salt(value)
     except ValueError as exc:
-        raise BatchSettlementError(f"deposit salt: {exc}") from exc
+        message = str(exc).replace("paymentInfo.salt", "the deposit salt", 1)
+        raise BatchSettlementError(message) from exc
 
 
 def erc3009_deposit_nonce(channel_id: str, salt: Any) -> str:
     """The ERC-3009 nonce the deposit collector expects: ``keccak256(abi.encode(bytes32 channelId, uint256 salt))``."""
     abi_encode, _, keccak, _ = _crypto()
+    channel = _bytes32(channel_id, "channel_id")
     salt_int = int(_deposit_salt(salt), 16)
-    return "0x" + keccak(abi_encode(["bytes32", "uint256"], [_bytes32(channel_id, "channel_id"), salt_int])).hex()
+    return "0x" + keccak(abi_encode(["bytes32", "uint256"], [channel, salt_int])).hex()
 
 
 def _sign(wallet: Any, domain: Mapping[str, Any], types: Mapping[str, Any], primary: str, message: Mapping[str, Any]) -> str:
@@ -309,9 +311,12 @@ def build_deposit_payload(
         raise BatchSettlementError("requirements.extra needs the token's EIP-712 name and version")
     network = str(requirements["network"])
     channel_id = compute_channel_id(config, network)
-    # The salt that enters the nonce is the one that goes in the payload, as "0x" + 64 hex: an int used to go
-    # out as a JSON number. ``None`` draws a random one; ``0`` is the salt 0.
-    salt = "0x" + _secrets.token_bytes(32).hex() if deposit_salt is None else _deposit_salt(deposit_salt)
+    # The salt that enters the nonce is the one in the payload, as "0x" + 64 hex: an int used
+    # to go out as a JSON number. ``None`` draws a random one; ``0`` is the salt 0.
+    if deposit_salt is None:
+        salt = "0x" + _secrets.token_bytes(32).hex()
+    else:
+        salt = _deposit_salt(deposit_salt)
     valid_before = int(now if now is not None else time.time()) + _int(requirements.get("maxTimeoutSeconds", 3600), "maxTimeoutSeconds")
     domain = {
         "name": name,
