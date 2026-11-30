@@ -94,15 +94,27 @@ UNREACHABLE_RPC = "http://127.0.0.1:9"  # never contacted: nothing is sent
 CHANNEL = "0x" + "c1" * 32
 PAYER = "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A"
 
+# The edges are c0der's decision for both SDKs (2026-11-30), numbered as decided:
+#   (1) 0X is accepted as 0x and comes out lower case;  (2) whitespace around: error, never trimmed;
+#   (3) empty ("", "0x", b""): error;  (4) more than 64 hex digits: error, leading zeros too;
+#   (5) bytes of 1 to 32, big-endian, left-padded to 32;  (6) int up to 2**256 - 1, else error.
+# Plus the encargo's: a str of digits without 0x is an explicit error (never guessed), and so is any
+# str without 0x (c0der's answer to PREGUNTA-c0der.md).
+
 # (id, value, canonical form)
 ACCEPTED = [
     ("int-chico", 12345, SALT_12345),
-    ("int-cero", 0, _hex64(0)),
-    ("int-78-digitos", MAX, "0x" + "ff" * 32),
+    ("int-cero", 0, _hex64(0)),  # (6)
+    ("int-78-digitos-maximo", MAX, "0x" + "ff" * 32),  # (6)
     ("int-77-digitos-0xab", int("ab" * 32, 16), AB32),
     ("bytes-32", bytes([0xAB]) * 32, AB32),
     ("bytes-32-de-12345", BYTES_12345, SALT_12345),
     ("bytes-32-ceros", bytes(32), _hex64(0)),
+    ("bytes-cortos", bytes([0x30, 0x39]), SALT_12345),  # (5)
+    ("bytes-un-byte", bytes([0x07]), _hex64(7)),  # (5)
+    ("bytes-un-cero", bytes(1), _hex64(0)),  # (5)
+    # (5) six raw bytes, big-endian: NOT the 0x3039 they spell in ASCII.
+    ("bytes-texto-ascii", b"0x3039", _hex64(int.from_bytes(b"0x3039", "big"))),
     ("bytearray", bytearray([0xAB] * 32), AB32),
     ("hexbytes", HexBytes(bytes([0xAB]) * 32), AB32),
     ("hex-corto", "0x3039", SALT_12345),
@@ -111,7 +123,9 @@ ACCEPTED = [
     ("hex-62-digitos", "0x" + "ab" * 31, _hex64(int("ab" * 31, 16))),
     ("hex-64", AB32, AB32),
     ("hex-64-mayusculas", "0x" + "AB" * 32, AB32),
-    ("prefijo-0X", "0X" + "ab" * 32, AB32),
+    ("prefijo-0X", "0X" + "ab" * 32, AB32),  # (1)
+    ("prefijo-0X-corto-mayusculas", "0X3039", SALT_12345),  # (1)
+    ("hex-64-con-ceros-a-la-izquierda", "0x" + "00" * 31 + "07", _hex64(7)),
     ("hex-un-digito", "0x0", _hex64(0)),
 ]
 
@@ -121,22 +135,26 @@ REFUSED = [
     ("78-digitos-decimales-sin-0x", str(MAX), "has no 0x"),
     ("un-digito-sin-0x", "7", "has no 0x"),
     ("hex-sin-0x", "ab" * 32, "must be '0x'"),
-    ("int-2-a-la-256", 2**256, "outside uint256"),
-    ("int-negativo", -1, "outside uint256"),
-    ("hex-65-digitos", "0x1" + "0" * 64, "more than 32 bytes"),
-    ("hex-33-bytes-con-ceros", "0x" + "00" * 33, "more than 32 bytes"),
-    ("bytes-33", bytes(33), "has 33 bytes"),
-    ("bytes-vacios", b"", "has 0 bytes"),
-    ("bytes-cortos", bytes([0x30, 0x39]), "has 2 bytes"),
-    ("bytes-un-cero", bytes(1), "has 1 bytes"),
-    ("bytes-texto-ascii", b"0x3039", "has 6 bytes"),
-    ("str-vacio", "", "must be '0x'"),
-    ("solo-prefijo", "0x", "1 to 64 hex digits"),
+    ("int-2-a-la-256", 2**256, "outside uint256"),  # (6)
+    ("int-negativo", -1, "outside uint256"),  # (6)
+    ("hex-65-digitos", "0x1" + "0" * 64, "more than 32 bytes"),  # (4)
+    ("hex-65-digitos-cero-a-la-izquierda", "0x0" + "f" * 64, "more than 32 bytes"),  # (4)
+    ("hex-33-bytes-con-ceros", "0x" + "00" * 33, "more than 32 bytes"),  # (4)
+    ("bytes-33", bytes(33), "has 33 bytes"),  # (5)
+    ("bytes-33-con-cero-a-la-izquierda", bytes(1) + bytes([0xFF]) * 32, "has 33 bytes"),  # (5)
+    ("bytes-vacios", b"", "has 0 bytes"),  # (3)
+    ("str-vacio", "", "must be '0x'"),  # (3)
+    ("solo-prefijo", "0x", "1 to 64 hex digits"),  # (3)
+    ("solo-prefijo-0X", "0X", "1 to 64 hex digits"),  # (3)
     ("bool-true", True, "bool"),
     ("bool-false", False, "bool"),
-    ("espacio-delante", " 0x3039", "must be '0x'"),
-    ("espacio-detras", "0x3039 ", "1 to 64 hex digits"),
-    ("salto-de-linea-al-final", "0x3039" + chr(10), "1 to 64 hex digits"),
+    ("espacio-delante", " 0x3039", "must be '0x'"),  # (2)
+    ("espacio-detras", "0x3039 ", "1 to 64 hex digits"),  # (2)
+    ("espacios-alrededor", " 0x3039 ", "must be '0x'"),  # (2)
+    ("tabulador-detras", "0x3039" + chr(9), "1 to 64 hex digits"),  # (2)
+    ("espacio-tras-el-prefijo", "0x 3039", "1 to 64 hex digits"),  # (2)
+    ("salto-de-linea-al-final", "0x3039" + chr(10), "1 to 64 hex digits"),  # (2)
+    ("espacio-antes-de-digitos-sin-0x", " 12345", "must be '0x'"),  # (2)
     ("guion-bajo", "0x30_39", "1 to 64 hex digits"),
     ("doble-prefijo", "0x0x3039", "1 to 64 hex digits"),
     ("signo-menos", "0x-1", "1 to 64 hex digits"),
@@ -258,10 +276,11 @@ class TestTheForms:
 
         assert canonical_salt(Loud(12345)) == SALT_12345
 
-    def test_bytes_of_ascii_hex_are_not_the_integer_they_spell(self):
-        """b"0x3039" from a driver is six ASCII bytes: refused, never read as 0x3039 or as them."""
-        with pytest.raises(ValueError, match="has 6 bytes"):
-            canonical_salt(b"0x3039")
+    def test_bytes_are_raw_big_endian_never_the_text_they_spell(self):
+        """Decision (5): bytes are the integer's bytes. b"0x3039" is six raw bytes, not 0x3039."""
+        assert canonical_salt(b"0x3039") != SALT_12345
+        assert canonical_salt(b"0x3039") == "0x" + "00" * 26 + b"0x3039".hex()
+        assert canonical_salt(bytes([0x30, 0x39])) == SALT_12345
 
     def test_one_function_everywhere(self):
         assert uvd_x402_sdk.canonical_salt is es.canonical_salt
@@ -318,7 +337,7 @@ class TestOneNonce:
         assert _nonce(MAX) == _nonce("0x" + "ff" * 32)
 
     @pytest.mark.parametrize(
-        "value", ["12345", str(MAX), "ab" * 32, 2**256, -1, b"", bytes([0x30, 0x39]), b"0x3039"]
+        "value", ["12345", str(MAX), "ab" * 32, 2**256, -1, b"", bytes(33), " 0x3039"]
     )
     def test_every_reader_refuses_what_canonical_salt_refuses(self, value):
         client = _client()
@@ -345,8 +364,8 @@ class TestOneNonce:
 
     @pytest.mark.parametrize(
         "value",
-        [12345, "0x3039", BYTES_12345, MAX, "0x" + "AB" * 32],
-        ids=["int-chico", "hex-corto", "bytes-32", "int-78-digitos", "mayusculas"],
+        [12345, "0x3039", BYTES_12345, bytes([0x30, 0x39]), MAX, "0x" + "AB" * 32],
+        ids=["int-chico", "hex-corto", "bytes-32", "bytes-cortos", "int-78-digitos", "mayusculas"],
     )
     def test_charge_signs_the_nonce_of_the_tuple_it_sends(self, value):
         client = _client()
@@ -545,6 +564,7 @@ SPELLINGS_OF_12345 = [
     ("prefijo-0X", "0X3039"),
     ("int", 12345),
     ("bytes", BYTES_12345),
+    ("bytes-cortos", bytes([0x30, 0x39])),
     ("hexbytes", HexBytes(BYTES_12345)),
 ]
 
@@ -620,12 +640,19 @@ class TestGuardMutations:
         assert len(m.canonical_salt(2**256)) == 67
         m.canonical_salt(-1)
 
-    def test_m03_without_the_bytes_length_guard_short_and_long_bytes_pass(self, monkeypatch):
-        rest = NL + " " * 12 + "raise ValueError(" + NL + " " * 16 + 'f"paymentInfo.salt has'
-        m = _mutant_of(es, "if len(raw) != 32:" + rest, "if False:" + rest, monkeypatch)
+    def test_m03_without_the_bytes_length_guard_33_and_0_bytes_pass(self, monkeypatch):
+        m = _mutant_of(es, "if not 1 <= len(raw) <= 32:", "if False:", monkeypatch)
         assert len(m.canonical_salt(bytes(33))) == 68
+        assert m.canonical_salt(b"") == _hex64(0)
+
+    def test_m14_without_the_bytes_padding_short_bytes_stay_short(self, monkeypatch):
+        m = _mutant_of(
+            es,
+            'return "0x" + raw.rjust(32, ',
+            'return "0x" + (lambda r, *_: r)(raw, ',
+            monkeypatch,
+        )
         assert m.canonical_salt(bytes([0x30, 0x39])) == "0x3039"
-        assert m.canonical_salt(b"0x3039") == "0x" + b"0x3039".hex()
 
     def test_m04_reading_a_bare_str_as_hex_lets_12345_through(self, monkeypatch):
         m = _mutant_of(es, 'if salt[:2] in ("0x", "0X"):', "if True:", monkeypatch)

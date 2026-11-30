@@ -2787,7 +2787,7 @@ caller cannot see:
 - **`paymentInfo.salt` is `bytes32` on the wire and `uint256` in the signature.**
   The facilitator converts it (`U256::from_be_bytes`); signing it as a string
   produces a different digest and a silent `bad_signature`. The SDK converts it
-  for you, with `canonical_salt` (0.115.0): an `int`, 32 `bytes` or `0x` hex all
+  for you, with `canonical_salt` (0.115.0): an `int`, `bytes` or `0x` hex all
   become `"0x"` + 64 hex on the wire, and a string without `0x` is refused
   (`"12345"` is decimal to one reader and hex to another).
 - **`amount` is signed.** Signing `max_amount` and submitting a partial release
