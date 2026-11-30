@@ -440,6 +440,7 @@ from uvd_x402_sdk.escrow_signing import (
     build_escrow_pre_auth,
     build_lifecycle_auth,
     build_lifecycle_typed_data,
+    canonical_salt,
     compute_escrow_nonce,
     lifecycle_auth_from_signature,
 )
@@ -796,6 +797,7 @@ __all__ = [
     # surface is uvd_x402_sdk.escrow_signing.__all__.
     "build_escrow_pre_auth",
     "compute_escrow_nonce",
+    "canonical_salt",
     "ESCROW_PAYMENT_INFO_TYPEHASH",
     "RECEIVE_WITH_AUTHORIZATION_TYPES",
     "VERIFIED_USDC_DOMAINS",
