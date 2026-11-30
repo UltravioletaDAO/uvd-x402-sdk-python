@@ -2786,10 +2786,14 @@ caller cannot see:
 
 - **`paymentInfo.salt` is `bytes32` on the wire and `uint256` in the signature.**
   The facilitator converts it (`U256::from_be_bytes`); signing it as a string
-  produces a different digest and a silent `bad_signature`. The SDK converts it
-  for you, with `canonical_salt` (0.115.0): an `int`, `bytes` or `0x` hex all
-  become `"0x"` + 64 hex on the wire, and a string without `0x` is refused
-  (`"12345"` is decimal to one reader and hex to another).
+  produces a different digest and a silent `bad_signature`. The SDK reads it
+  with `canonical_salt` (0.115.0): an `int`, `bytes` or `0x` hex are the same
+  integer to every reader, and a string without `0x` is refused (`"12345"` is
+  decimal to one reader and hex to another). `AdvancedEscrowClient` also SENDS
+  it as `"0x"` + 64 hex. When you build the block yourself, `build_lifecycle_auth`
+  only signs: the wire dict travels as you wrote it, so put
+  `canonical_salt(salt)` in it (x402-rs refuses a JSON number and any hex that
+  is not 64 digits).
 - **`amount` is signed.** Signing `max_amount` and submitting a partial release
   is an order that does not verify — and a partial is the normal case for a
   stream.

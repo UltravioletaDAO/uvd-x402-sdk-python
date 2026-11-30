@@ -89,6 +89,7 @@ EM_NONCE = EM["static_vector"]["expected_nonce"]
 EM_CHAIN = EM["network_config"]["chain_id"]
 EM_ESCROW = EM["network_config"]["escrow"]
 
+NOT_PERIODIC = "0123456789abcdef" * 4  # 64 hex, no 0x, no period shorter than 16
 SIGNER_KEY = "0x" + "4b" * 32  # synthetic, never held funds
 UNREACHABLE_RPC = "http://127.0.0.1:9"  # never contacted: nothing is sent
 CHANNEL = "0x" + "c1" * 32
@@ -268,6 +269,17 @@ class TestTheForms:
         with pytest.raises(ValueError) as caught:
             canonical_salt(2**300)
         assert str(2**300) not in str(caught.value)
+
+    @pytest.mark.parametrize(
+        "value, text", [(NOT_PERIODIC, NOT_PERIODIC), (2**300, str(2**300))], ids=["str", "int"]
+    )
+    def test_the_message_shows_exactly_the_first_8_characters(self, value, text):
+        """With a value that does not repeat: "ab" * 32 hides any cut from 8 to 15 characters."""
+        with pytest.raises(ValueError) as caught:
+            canonical_salt(value)
+        message = str(caught.value)
+        assert repr(text[:8]) in message
+        assert text[:9] not in message
 
     def test_an_int_subclass_cannot_write_its_own_hex(self):
         class Loud(int):
@@ -468,6 +480,22 @@ class _Signer:
         return {"signature": "0x" + "00" * 65}
 
 
+def _deposit_salt_sent(salt: Any, module: ModuleType = bs) -> str:
+    """The salt ``build_deposit_payload(deposit_salt=salt)`` puts in the payload."""
+    config = module.ChannelConfig(
+        payer=PAYER, payer_authorizer=PAYER, receiver=EM_PI["receiver"],
+        receiver_authorizer=EM_PI["receiver"], token=EM_PI["token"], withdraw_delay=900,
+    )
+    requirements = {
+        "network": "eip155:8453", "asset": EM_PI["token"],
+        "extra": {"name": "USD Coin", "version": "2"},
+    }
+    payload = module.build_deposit_payload(
+        _Signer(), requirements, config, 30_000, 3_000, deposit_salt=salt, now=1_800_000_000
+    )
+    return payload["deposit"]["authorization"]["erc3009Authorization"]["salt"]
+
+
 class TestTheWire:
     @pytest.mark.parametrize("value", [r[1] for r in WIRE_FORMS], ids=_ids(WIRE_FORMS))
     def test_payment_info_keeps_the_canonical_form(self, value):
@@ -533,6 +561,14 @@ class TestTheWire:
         drawn = client.build_payment_info(EM_PI["receiver"], 1_000).salt
         assert _CANONICAL.fullmatch(drawn) and drawn != _hex64(0)
         assert client.build_payment_info(EM_PI["receiver"], 1_000, salt=12345).salt == SALT_12345
+        with pytest.raises(ValueError, match="must be '0x'"):
+            client.build_payment_info(EM_PI["receiver"], 1_000, salt="")
+        # The deposit the same way: 0 is the salt 0, "" is refused, None draws one.
+        assert _deposit_salt_sent(0) == _hex64(0)
+        with pytest.raises(bs.BatchSettlementError):
+            _deposit_salt_sent("")
+        drawn_deposit = _deposit_salt_sent(None)
+        assert _CANONICAL.fullmatch(drawn_deposit) and drawn_deposit != _hex64(0)
 
     def test_the_producers_already_emit_the_canonical_form(self):
         assert _CANONICAL.fullmatch(ae.PaymentInfo(
@@ -729,6 +765,17 @@ class TestGuardMutations:
             m.canonical_salt("ab" * 32)
         assert "ab" * 32 in str(caught.value)
 
+    def test_m15_a_longer_cut_shows_more_than_8_characters(self, monkeypatch):
+        m = _mutant_of(
+            es,
+            'return f"{text[:8]!r}... ({len(text)} characters)"',
+            'return f"{text[:15]!r}... ({len(text)} characters)"',
+            monkeypatch,
+        )
+        with pytest.raises(ValueError) as caught:
+            m.canonical_salt(NOT_PERIODIC)
+        assert NOT_PERIODIC[:9] in str(caught.value)
+
     # the readers
 
     def test_r01_without_post_init_the_dataclass_keeps_an_int(self, monkeypatch):
@@ -820,6 +867,24 @@ class TestGuardMutations:
             _Signer(), requirements, config, 30_000, 3_000, deposit_salt=MAX, now=1_800_000_000
         )
         assert payload["deposit"]["authorization"]["erc3009Authorization"]["salt"] == MAX
+
+    def test_r11_without_the_rename_the_deposit_error_names_payment_info(self, monkeypatch):
+        m = _mutant_of(
+            bs,
+            'message = str(exc).replace("paymentInfo.salt", "the deposit salt", 1)',
+            "message = str(exc)",
+            monkeypatch,
+        )
+        with pytest.raises(m.BatchSettlementError) as caught:
+            m.erc3009_deposit_nonce(CHANNEL, "12345")
+        assert str(caught.value).startswith("paymentInfo.salt ")
+
+    def test_r12_the_old_deposit_guard_turns_salt_zero_into_a_random_one(self, monkeypatch):
+        m = _mutant_of(
+            bs, "if deposit_salt is None:", "if not deposit_salt:", monkeypatch
+        )
+        assert _deposit_salt_sent(0, m) != _hex64(0)
+        assert _CANONICAL.fullmatch(_deposit_salt_sent("", m))
 
     def test_r10_the_old_build_payment_info_turns_salt_zero_into_a_random_one(self, monkeypatch):
         m = _mutant_of(
