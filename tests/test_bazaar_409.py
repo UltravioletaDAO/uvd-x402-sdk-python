@@ -32,7 +32,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import warnings
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -376,9 +376,49 @@ def test_an_oversized_body_is_rejected_before_copy_or_decode(monkeypatch, operat
 
             yield SimpleNamespace(nbytes=view.nbytes, tobytes=copy)
 
-    content = bytearray(_body(ALREADY).ljust(_MAX_RAW_BODY_BYTES + 1))
+    class FailOnBytes(bytearray):
+        def __bytes__(self):
+            pytest.fail("oversized body was converted to bytes before checking its size")
+
+    content = FailOnBytes(_body(ALREADY).ljust(_MAX_RAW_BODY_BYTES + 1))
     monkeypatch.setattr(discovery, "memoryview", inspect_buffer, raising=False)
-    assert discovery._read_object(content) is None
+    outcome = classify_registration(409, content)
+    assert outcome.kind is RegistrationKind.UNKNOWN
+    assert outcome.reason == "not_a_json_object"
+    assert outcome.body is None
+
+
+def test_a_bytearray_at_the_limit_cannot_resize_between_measurement_and_copy(monkeypatch):
+    content = bytearray(_body(ALREADY).ljust(_MAX_RAW_BODY_BYTES))
+
+    class ObservedView:
+        def __init__(self, view):
+            self.view = view
+            self.measured = False
+
+        @property
+        def nbytes(self):
+            self.measured = True
+            return self.view.nbytes
+
+        def tobytes(self):
+            return self.view.tobytes()
+
+    @contextmanager
+    def observe_buffer(buffer):
+        with memoryview(buffer) as raw:
+            view = ObservedView(raw)
+            yield view
+        if view.measured and buffer is content:
+            # A resize after the snapshot leaves it valid. Before the copy,
+            # the trailing byte breaks the JSON if no other view pins the size.
+            with suppress(BufferError):
+                buffer.extend(b"!")
+
+    monkeypatch.setattr(discovery, "memoryview", observe_buffer, raising=False)
+    outcome = classify_registration(409, content)
+    assert outcome.kind is RegistrationKind.ALREADY_REGISTERED
+    assert outcome.body == ALREADY
 
 
 @pytest.mark.parametrize(
