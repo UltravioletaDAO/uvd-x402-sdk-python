@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Optional, Union
+from typing import Any, Callable, Optional, Union
 
 __all__ = [
     "MAX_CHALLENGE_BYTES",
@@ -162,6 +162,8 @@ def loads_bounded(
     *,
     max_bytes: Optional[int] = MAX_CHALLENGE_BYTES,
     max_depth: int = MAX_JSON_DEPTH,
+    parse_constant: Optional[Callable[[str], Any]] = None,
+    object_pairs_hook: Optional[Callable[[list[tuple[str, Any]]], Any]] = None,
 ) -> Any:
     """``json.loads(data)``, refusing a document over ``max_bytes`` or ``max_depth``.
 
@@ -172,6 +174,11 @@ def loads_bounded(
     stack is reported as ``"too-deep"`` too. ``max_bytes=None`` means no size
     ceiling; there is always a depth ceiling, and ``max_depth`` above
     1000 is a :class:`ValueError`.
+
+    ``parse_constant`` and ``object_pairs_hook`` are handed to ``json.loads``
+    as they are, and only when given: a caller that must refuse ``NaN`` /
+    ``Infinity`` (JSON has neither) or see a key written twice gets them
+    without a second, unbounded parse.
     """
     _check_limits(max_bytes, max_depth)
     if not isinstance(data, (str, bytes, bytearray, memoryview)):
@@ -189,8 +196,13 @@ def loads_bounded(
         raise JSONBoundsError(
             "too-deep", f"JSON document nests deeper than {max_depth} levels"
         )
+    hooks: dict[str, Any] = {}
+    if parse_constant is not None:
+        hooks["parse_constant"] = parse_constant
+    if object_pairs_hook is not None:
+        hooks["object_pairs_hook"] = object_pairs_hook
     try:
-        return json.loads(text)
+        return json.loads(text, **hooks)
     except RecursionError:
         raise JSONBoundsError(
             "too-deep", "JSON document nests deeper than the stack allows"

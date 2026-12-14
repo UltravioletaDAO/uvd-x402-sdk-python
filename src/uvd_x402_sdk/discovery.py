@@ -18,8 +18,8 @@ Example:
     ...     # Newer filters are sent only when passed (see list_resources)
     ...     cheap_posts = await bazaar.list_resources(max_price_usd="0.05", method="POST")
     ...
-    ...     # Register your own resource
-    ...     await bazaar.register_resource(
+    ...     # Register your own resource; the answer comes back read (see register)
+    ...     outcome = await bazaar.register(
     ...         url="https://api.example.com/data",
     ...         resource_type="http",
     ...         description="Premium data API",
@@ -30,15 +30,22 @@ Example:
     ...             "payTo": "0xYourWallet...",
     ...         }],
     ...     )
+    ...     if not outcome.ok:
+    ...         print(outcome.kind, outcome.error_code, outcome.reason)
 """
 
+import re
+import warnings
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional, Union
+from enum import Enum
+from typing import Any, Dict, FrozenSet, List, NoReturn, Optional, Tuple, Union
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
+from uvd_x402_sdk.bounded_json import MAX_CHALLENGE_BYTES, loads_bounded
 from uvd_x402_sdk.stack_key import (
     refuse_redirect_hook,
     stack_key_request_kwargs,
@@ -316,6 +323,260 @@ class DiscoveryResponse(BaseModel):
         extra = "allow"
 
 
+# ---------------------------------------------------------------------------
+# What POST /discovery/register answered.
+#
+# Read in x402-rs `main` (2.61.0, edbbd5af): `post_discovery_register`,
+# `reregistration_response` and `discovery_error_response` in
+# `src/handlers.rs`, `DiscoveryRegistry::register` in `src/discovery.rs`,
+# `ReregisterRefusal::code` in `src/discovery_health.rs`.
+#
+#   201  a new listing.
+#   200  (2.60.0 and later) a re-registration of a URL already held, accepted:
+#        `updated` true, or false when the listing already had those terms.
+#   409  without `errorCode`, `error` "Resource already registered": the URL
+#        is held (`DiscoveryError::AlreadyExists`). Only facilitators before
+#        2.60.0 answer it; later ones re-register a held URL instead.
+#   409  `errorCode` `catalog_full` (2.60.4 and later): a NEW URL while the
+#        catalog holds `catalog.maxRegistered` listings. Nothing was listed.
+#   409  `errorCode` `reregistration_*` (six of them, 2.60.0 and later): the
+#        URL is held and the re-registration was refused.
+#
+# Every other 409 is UNKNOWN, and UNKNOWN is not success: a 409 that cannot be
+# read does not prove that the URL is listed.
+# ---------------------------------------------------------------------------
+
+#: The ``error`` of the 409 a facilitator before x402-rs 2.60.0 answers for a
+#: URL its catalog already holds (``DiscoveryError::AlreadyExists``): this
+#: literal, the same since the Bazaar's first commit, and NO ``errorCode`` key.
+#: The only 409 :func:`classify_registration` reads as already registered.
+ALREADY_REGISTERED_ERROR = "Resource already registered"
+
+#: ``errorCode`` of the 409 x402-rs 2.60.4 and later answer a NEW URL once the
+#: catalog holds ``catalog.maxRegistered`` listings (``GET /discovery/config``).
+#: Nothing was listed; retrying does not help until the catalog has room.
+CATALOG_FULL_ERROR_CODE = "catalog_full"
+
+#: ``errorCode`` of the six 409s that refuse a re-registration (x402-rs 2.60.0
+#: and later): the URL is in the catalog, but not with what was sent
+#: (``reregistration_recipient_change``: its listing pays someone else), it is
+#: held by the health prober, or its terms follow another source. The other
+#: refusals of a re-registration are a 404, two 422s and a 429, which
+#: :meth:`BazaarClient.register` raises like any other HTTP error.
+REREGISTRATION_REFUSAL_CODES: FrozenSet[str] = frozenset(
+    {
+        "reregistration_does_not_match_live_402",
+        "reregistration_feed_copy",
+        "reregistration_listing_held",
+        "reregistration_live_recipient_undeclared",
+        "reregistration_omits_live_offer",
+        "reregistration_recipient_change",
+    }
+)
+
+#: ``RegistrationOutcome.reason`` of an :attr:`RegistrationKind.UNKNOWN` answer.
+REGISTRATION_UNKNOWN_REASONS: Tuple[str, ...] = (
+    "unexpected_status",  # neither 201, 200 nor 409
+    "not_a_json_object",  # a 409 whose body is not one readable JSON object
+    "duplicate_field",  # a 409 that gives `error`, `errorCode` or `limit` twice
+    "not_already_registered",  # a 409 without `errorCode` whose `error` is another text
+    "unreadable_error_code",  # a 409 whose `errorCode` is not lower_snake of 1..64
+    "unknown_error_code",  # a 409 with a readable `errorCode` this SDK does not know
+)
+
+# An `errorCode` is reported only in the facilitator's own shape: anything
+# else (a line break, a number, null) is not one of its codes, and a caller
+# that logs it on one line must not have the line split.
+_READABLE_ERROR_CODE = re.compile(r"[a-z0-9_]{1,64}")
+
+# The fields the classification of a 409 reads. One given twice is an answer
+# two readers could read two ways.
+_CLASSIFIED_FIELDS = frozenset({"error", "errorCode", "limit"})
+
+
+class RegistrationKind(str, Enum):
+    """How :func:`classify_registration` read an answer of ``POST /discovery/register``."""
+
+    #: 201: a new listing.
+    REGISTERED = "registered"
+    #: 200 (x402-rs 2.60.0 and later): a re-registration of a URL already held,
+    #: accepted. It changes the payment terms only; the listing keeps its
+    #: description, metadata and extensions.
+    REREGISTERED = "reregistered"
+    #: 409 ``DiscoveryError::AlreadyExists`` (facilitators before 2.60.0): the
+    #: URL is held, by the listing it already had. Nothing was compared.
+    ALREADY_REGISTERED = "already_registered"
+    #: 409 ``catalog_full``: nothing was listed.
+    CATALOG_FULL = "catalog_full"
+    #: 409 ``reregistration_*``: the URL is held, the re-registration refused.
+    REREGISTRATION_REFUSED = "reregistration_refused"
+    #: Anything else (``reason`` says what). Not success.
+    UNKNOWN = "unknown"
+
+
+_OK_KINDS = frozenset(
+    {
+        RegistrationKind.REGISTERED,
+        RegistrationKind.REREGISTERED,
+        RegistrationKind.ALREADY_REGISTERED,
+    }
+)
+
+
+@dataclass(frozen=True)
+class RegistrationOutcome:
+    """An answer of ``POST /discovery/register``, read (:func:`classify_registration`).
+
+    ``ok`` is true for ``registered``, ``reregistered`` and
+    ``already_registered``, and for nothing else: ``catalog_full``, a refused
+    re-registration and every answer this SDK cannot read are not success.
+
+    ``error_code`` is the facilitator's ``errorCode`` when it has its shape
+    (lower_snake, 1 to 64 characters), else ``None``. ``limit`` is the limit
+    of a ``catalog_full`` when it is an integer. ``updated`` is the
+    ``updated`` of a ``reregistered`` when it is a boolean. ``reason`` names,
+    for ``unknown`` only, what made it unknown (``REGISTRATION_UNKNOWN_REASONS``).
+    ``body`` is the JSON object of the answer (``mismatches``, ``omitted``,
+    ``payTo``, ``hint``...), ``None`` when the body is not one; it is left out
+    of ``repr`` and of equality.
+    """
+
+    kind: RegistrationKind
+    status_code: int
+    error_code: Optional[str] = None
+    limit: Optional[int] = None
+    updated: Optional[bool] = None
+    reason: Optional[str] = None
+    body: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
+
+    @property
+    def ok(self) -> bool:
+        """Whether the URL is listed by this answer: registered, re-registered
+        or (a facilitator before x402-rs 2.60.0) already registered."""
+        return self.kind in _OK_KINDS
+
+
+class _JsonObject(Dict[str, Any]):
+    """A JSON object, and the keys it gave more than once."""
+
+    repeated: FrozenSet[str] = frozenset()
+
+
+def _json_object(pairs: List[Tuple[str, Any]]) -> _JsonObject:
+    obj = _JsonObject()
+    repeated = set()
+    for key, value in pairs:
+        if key in obj:
+            repeated.add(key)
+        obj[key] = value
+    obj.repeated = frozenset(repeated)
+    return obj
+
+
+def _refuse_constant(name: str) -> NoReturn:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _read_object(content: Union[bytes, bytearray, memoryview]) -> Optional[_JsonObject]:
+    """The JSON object of a response body, or ``None``.
+
+    The byte limit includes a leading UTF-8 BOM and is checked before
+    copying or decoding the body. JSON over HTTP is UTF-8 (RFC 8259 section
+    8.1), so decode as strict UTF-8 with an optional BOM. ``loads_bounded``
+    checks nesting and rejects ``NaN`` and ``Infinity`` via the parse hook.
+    """
+    # Keep mutable buffers the same size until the copy is complete.
+    with memoryview(content) as raw:
+        if raw.nbytes > MAX_CHALLENGE_BYTES:
+            return None
+        body = content if type(content) is bytes else raw.tobytes()
+    try:
+        value = loads_bounded(
+            body.decode("utf-8-sig"),
+            max_bytes=None,
+            parse_constant=_refuse_constant,
+            object_pairs_hook=_json_object,
+        )
+    except ValueError:  # UnicodeDecodeError, JSONDecodeError, JSONBoundsError, a constant
+        return None
+    return value if isinstance(value, _JsonObject) else None
+
+
+def _unknown(
+    status_code: int,
+    reason: str,
+    body: Optional[Dict[str, Any]],
+    error_code: Optional[str] = None,
+) -> RegistrationOutcome:
+    return RegistrationOutcome(
+        RegistrationKind.UNKNOWN, status_code, error_code=error_code, reason=reason, body=body
+    )
+
+
+def classify_registration(
+    status_code: int, content: Union[bytes, bytearray, memoryview, None]
+) -> RegistrationOutcome:
+    """Read an answer of ``POST /discovery/register``: its status and the bytes of its body.
+
+    For a caller that sends the request itself; :meth:`BazaarClient.register`
+    sends it and calls this. 201 is ``registered`` and 200 ``reregistered``,
+    whatever the body. A 409 is read by its body (see
+    :class:`RegistrationKind`): ``already_registered`` only for the exact
+    shape of x402-rs's old duplicate answer (``error`` equal to
+    ``ALREADY_REGISTERED_ERROR`` and NO ``errorCode`` key, not even a
+    ``null`` one), ``catalog_full`` and ``reregistration_refused`` only for
+    their exact codes, and anything else ``unknown``. Any other status is
+    ``unknown`` (``unexpected_status``). Never raises for what the body holds;
+    ``TypeError`` when the arguments are not an ``int`` and bytes (or ``None``).
+    """
+    if isinstance(status_code, bool) or not isinstance(status_code, int):
+        raise TypeError("status_code must be an int")
+    if content is None:
+        content = b""
+    if not isinstance(content, (bytes, bytearray, memoryview)):
+        raise TypeError("content must be the body's bytes (bytes, bytearray, memoryview) or None")
+    found = _read_object(content)
+    body = None if found is None else dict(found)
+
+    if status_code == 201:
+        return RegistrationOutcome(RegistrationKind.REGISTERED, 201, body=body)
+    if status_code == 200:
+        updated = None if found is None else found.get("updated")
+        return RegistrationOutcome(
+            RegistrationKind.REREGISTERED,
+            200,
+            updated=updated if isinstance(updated, bool) else None,
+            body=body,
+        )
+    if status_code != 409:
+        return _unknown(status_code, "unexpected_status", body)
+    if found is None:
+        return _unknown(409, "not_a_json_object", None)
+    if found.repeated & _CLASSIFIED_FIELDS:
+        return _unknown(409, "duplicate_field", body)
+    if "errorCode" not in found:
+        if found.get("error") == ALREADY_REGISTERED_ERROR:
+            return RegistrationOutcome(RegistrationKind.ALREADY_REGISTERED, 409, body=body)
+        return _unknown(409, "not_already_registered", body)
+    code = found["errorCode"]
+    if not isinstance(code, str) or not _READABLE_ERROR_CODE.fullmatch(code):
+        return _unknown(409, "unreadable_error_code", body)
+    if code == CATALOG_FULL_ERROR_CODE:
+        limit = found.get("limit")
+        return RegistrationOutcome(
+            RegistrationKind.CATALOG_FULL,
+            409,
+            error_code=code,
+            limit=limit if type(limit) is int else None,
+            body=body,
+        )
+    if code in REREGISTRATION_REFUSAL_CODES:
+        return RegistrationOutcome(
+            RegistrationKind.REREGISTRATION_REFUSED, 409, error_code=code, body=body
+        )
+    return _unknown(409, "unknown_error_code", body, error_code=code)
+
+
 class BazaarClient:
     """
     Client for the x402 Bazaar Discovery API.
@@ -466,6 +727,86 @@ class BazaarClient:
         response.raise_for_status()
         return DiscoveryResponse.model_validate(response.json())
 
+    @staticmethod
+    def _register_payload(
+        url: str,
+        resource_type: str,
+        description: str,
+        accepts: Optional[List[Dict[str, Any]]],
+        metadata: Optional[Dict[str, Any]],
+        extensions: Optional[dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """The body of ``POST /discovery/register``, the same for both methods."""
+        if extensions is not None and not isinstance(extensions, dict):
+            raise ValueError(
+                "extensions must be an object keyed by extension name, such as "
+                "what bazaar_extension(...) returns"
+            )
+        payload: Dict[str, Any] = {
+            "url": url,
+            "type": resource_type,
+            "description": description,
+        }
+        if accepts:
+            payload["accepts"] = accepts
+        if metadata:
+            payload["metadata"] = metadata
+        if extensions:
+            payload["extensions"] = extensions
+        return payload
+
+    async def _post_register(self, payload: Dict[str, Any]) -> httpx.Response:
+        endpoint = f"{self.base_url}/discovery/register"
+        return await self._client.post(endpoint, json=payload, **self._stack_key_kwargs())
+
+    async def register(
+        self,
+        url: str,
+        resource_type: str = "http",
+        description: str = "",
+        accepts: Optional[List[Dict[str, Any]]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+        *,
+        extensions: Optional[dict[str, Any]] = None,
+    ) -> RegistrationOutcome:
+        """
+        Register a paid resource in the Bazaar and return the answer, read.
+
+        Same arguments and the same request as :meth:`register_resource`. The
+        difference is the 409: this method reads it by its body
+        (:func:`classify_registration`) instead of raising, because a 409 is
+        not one answer. ``catalog_full`` (x402-rs 2.60.4 and later) means
+        nothing was listed; only x402-rs's old duplicate answer means the URL
+        is already registered; a 409 this SDK cannot read is ``unknown``. Only
+        the first and ``registered`` / ``reregistered`` make ``ok`` true.
+
+        Raises like :meth:`register_resource` for everything that is not a
+        2xx or a 409: ``httpx.HTTPStatusError`` (a 400, the 404 / 422 / 429
+        of a refused re-registration with its ``Retry-After``, a 5xx, a 3xx),
+        ``StackKeyRedirectError`` for a redirect of a request that carried
+        the stack key, ``httpx.HTTPError`` when no answer came.
+
+        Example:
+            >>> outcome = await bazaar.register(
+            ...     url="https://api.example.com/premium-data",
+            ...     accepts=[...],
+            ...     extensions=bazaar_extension(...),
+            ... )
+            >>> if outcome.ok:
+            ...     pass  # registered, reregistered, or already_registered
+            ... elif outcome.kind is RegistrationKind.CATALOG_FULL:
+            ...     pass  # nothing listed; outcome.limit is the catalog's limit
+            ... else:
+            ...     pass  # outcome.error_code / outcome.reason / outcome.body say why
+        """
+        payload = self._register_payload(
+            url, resource_type, description, accepts, metadata, extensions
+        )
+        response = await self._post_register(payload)
+        if response.status_code != 409:
+            response.raise_for_status()
+        return classify_registration(response.status_code, response.content)
+
     async def register_resource(
         self,
         url: str,
@@ -478,6 +819,13 @@ class BazaarClient:
     ) -> Dict[str, Any]:
         """
         Register a paid resource in the Bazaar discovery registry.
+
+        Deprecated since 0.116.0: use :meth:`register`. This method raises
+        ``httpx.HTTPStatusError`` on every 409 and leaves the caller to tell
+        "already registered" from ``catalog_full`` or a refused
+        re-registration, and a caller that counts every 409 as already listed
+        reports a full catalog as a success. It still sends and returns
+        exactly what it did, with a ``DeprecationWarning``.
 
         Args:
             url: The URL of the paid resource
@@ -525,24 +873,16 @@ class BazaarClient:
             ...     ),
             ... )
         """
-        if extensions is not None and not isinstance(extensions, dict):
-            raise ValueError(
-                "extensions must be an object keyed by extension name, such as "
-                "what bazaar_extension(...) returns"
-            )
-        payload: Dict[str, Any] = {
-            "url": url,
-            "type": resource_type,
-            "description": description,
-        }
-        if accepts:
-            payload["accepts"] = accepts
-        if metadata:
-            payload["metadata"] = metadata
-        if extensions:
-            payload["extensions"] = extensions
-
-        endpoint = f"{self.base_url}/discovery/register"
-        response = await self._client.post(endpoint, json=payload, **self._stack_key_kwargs())
+        warnings.warn(
+            "BazaarClient.register_resource() is deprecated: it raises on every 409 "
+            "and a catalog_full 409 is not 'already registered'. Use "
+            "BazaarClient.register(), which returns a RegistrationOutcome.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        payload = self._register_payload(
+            url, resource_type, description, accepts, metadata, extensions
+        )
+        response = await self._post_register(payload)
         response.raise_for_status()
         return response.json()

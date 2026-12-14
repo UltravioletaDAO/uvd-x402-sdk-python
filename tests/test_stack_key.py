@@ -867,6 +867,7 @@ ESCROW_CALLS: dict[str, tuple] = {
 
 BAZAAR_CALLS: dict[str, tuple] = {
     "list_resources": ((), {}),
+    "register": (("https://example.invalid/resource",), {}),
     "register_resource": (("https://example.invalid/resource",), {}),
 }
 
@@ -1099,6 +1100,7 @@ async def test_the_async_clients_raise_on_a_redirect_and_never_follow_it(detour)
         lambda: escrow.get_escrow("e1"),
         lambda: escrow.release("e1"),
         lambda: bazaar.list_resources(),
+        lambda: bazaar.register("https://example.invalid/resource"),
         lambda: bazaar.register_resource("https://example.invalid/resource"),
     ]
     for call in raising:
