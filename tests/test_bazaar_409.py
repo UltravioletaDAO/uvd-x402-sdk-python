@@ -32,12 +32,15 @@ from __future__ import annotations
 import dataclasses
 import json
 import warnings
+from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import httpx
 import pytest
 
 import uvd_x402_sdk
+from uvd_x402_sdk import discovery
 from uvd_x402_sdk.discovery import (
     ALREADY_REGISTERED_ERROR,
     CATALOG_FULL_ERROR_CODE,
@@ -301,9 +304,81 @@ def test_the_old_shape_nested_deeper_than_the_bound_is_unknown():
     assert classify_registration(409, content).reason == "not_a_json_object"
 
 
-def test_the_old_shape_larger_than_the_bound_is_unknown():
-    content = _body({**ALREADY, "padding": "x" * (512 * 1024)})
+_MAX_RAW_BODY_BYTES = 512 * 1024
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_a_body_at_the_raw_byte_limit_is_read(encoding):
+    body = {**ALREADY, "extra": "\u00f1\U0001d11e"}
+    content = json.dumps(body, ensure_ascii=False).encode(encoding).ljust(_MAX_RAW_BODY_BYTES)
+    outcome = classify_registration(409, content)
+    assert outcome.kind is RegistrationKind.ALREADY_REGISTERED
+    assert outcome.body == body
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_a_body_one_byte_over_the_raw_limit_is_unknown(encoding):
+    content = json.dumps(ALREADY).encode(encoding).ljust(_MAX_RAW_BODY_BYTES + 1)
+    outcome = classify_registration(409, content)
+    assert outcome.kind is RegistrationKind.UNKNOWN
+    assert outcome.reason == "not_a_json_object"
+    assert outcome.body is None
+
+
+def test_a_wide_memoryview_is_bounded_by_its_bytes():
+    content = memoryview(_body(ALREADY).ljust(_MAX_RAW_BODY_BYTES + 4)).cast("I")
+    assert len(content) < _MAX_RAW_BODY_BYTES
+    assert content.nbytes > _MAX_RAW_BODY_BYTES
     assert classify_registration(409, content).reason == "not_a_json_object"
+
+
+def test_a_strided_memoryview_is_read_from_its_logical_bytes():
+    body = _body(ALREADY)
+    backing = bytearray(2 * len(body))
+    backing[::2] = body
+    outcome = classify_registration(409, memoryview(backing)[::2])
+    assert outcome.kind is RegistrationKind.ALREADY_REGISTERED
+    assert outcome.body == ALREADY
+
+
+def test_a_bytearray_is_measured_by_its_buffer():
+    class BytearrayWithCustomLength(bytearray):
+        def __len__(self):
+            return 0
+
+    content = BytearrayWithCustomLength(_body(ALREADY).ljust(_MAX_RAW_BODY_BYTES + 1))
+    assert classify_registration(409, content).reason == "not_a_json_object"
+
+
+def test_a_bytes_subclass_is_decoded_from_its_buffer():
+    class BytesWithCustomDecoder(bytes):
+        def decode(self, *args, **kwargs):
+            pytest.fail("the custom decoder replaced strict UTF-8")
+
+    outcome = classify_registration(409, BytesWithCustomDecoder(_body(ALREADY)))
+    assert outcome.kind is RegistrationKind.ALREADY_REGISTERED
+    assert outcome.body == ALREADY
+
+
+@pytest.mark.parametrize("operation", ["copy", "decode"])
+def test_an_oversized_body_is_rejected_before_copy_or_decode(monkeypatch, operation):
+    class FailOnDecode(bytes):
+        def decode(self, *args, **kwargs):
+            pytest.fail("oversized body was decoded")
+
+    @contextmanager
+    def inspect_buffer(content):
+        with memoryview(content) as view:
+            def copy():
+                if operation == "copy":
+                    pytest.fail("oversized body was copied")
+                return FailOnDecode(view.tobytes())
+
+            yield SimpleNamespace(nbytes=view.nbytes, tobytes=copy)
+
+    content = bytearray(_body(ALREADY).ljust(_MAX_RAW_BODY_BYTES + 1))
+    monkeypatch.setattr(discovery, "memoryview", inspect_buffer, raising=False)
+    assert discovery._read_object(content) is None
 
 
 @pytest.mark.parametrize(

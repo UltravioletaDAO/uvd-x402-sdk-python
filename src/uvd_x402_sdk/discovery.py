@@ -45,7 +45,7 @@ from typing import Any, Dict, FrozenSet, List, NoReturn, Optional, Tuple, Union
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
-from uvd_x402_sdk.bounded_json import loads_bounded
+from uvd_x402_sdk.bounded_json import MAX_CHALLENGE_BYTES, loads_bounded
 from uvd_x402_sdk.stack_key import (
     refuse_redirect_hook,
     stack_key_request_kwargs,
@@ -477,18 +477,23 @@ def _refuse_constant(name: str) -> NoReturn:
     raise ValueError(f"{name} is not JSON")
 
 
-def _read_object(content: bytes) -> Optional[_JsonObject]:
+def _read_object(content: Union[bytes, bytearray, memoryview]) -> Optional[_JsonObject]:
     """The JSON object of a response body, or ``None``.
 
-    JSON over HTTP is UTF-8 (RFC 8259 section 8.1): the body is decoded as
-    strict UTF-8, a leading BOM tolerated, so UTF-16 or a lone surrogate is
-    not read as an answer. ``loads_bounded`` bounds size and nesting; ``NaN``
-    and ``Infinity``, which JSON does not have (and ``JSON.parse`` refuses),
-    make the body unreadable too.
+    The byte limit includes a leading UTF-8 BOM and is checked before
+    copying or decoding the body. JSON over HTTP is UTF-8 (RFC 8259 section
+    8.1), so decode as strict UTF-8 with an optional BOM. ``loads_bounded``
+    checks nesting and rejects ``NaN`` and ``Infinity`` via the parse hook.
     """
+    # Keep mutable buffers the same size until the copy is complete.
+    with memoryview(content) as raw:
+        if raw.nbytes > MAX_CHALLENGE_BYTES:
+            return None
+        body = content if type(content) is bytes else raw.tobytes()
     try:
         value = loads_bounded(
-            content.decode("utf-8-sig"),
+            body.decode("utf-8-sig"),
+            max_bytes=None,
             parse_constant=_refuse_constant,
             object_pairs_hook=_json_object,
         )
@@ -530,7 +535,7 @@ def classify_registration(
         content = b""
     if not isinstance(content, (bytes, bytearray, memoryview)):
         raise TypeError("content must be the body's bytes (bytes, bytearray, memoryview) or None")
-    found = _read_object(bytes(content))
+    found = _read_object(content)
     body = None if found is None else dict(found)
 
     if status_code == 201:
