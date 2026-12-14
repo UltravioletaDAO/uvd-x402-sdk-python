@@ -146,11 +146,26 @@ jobs:
         run: pip install -e '.[signer,near]'
         working-directory: uvd-x402-sdk-python
 
-      - name: Install and build the TypeScript SDK
+      - name: Install the TypeScript SDK
         working-directory: uvd-x402-sdk-typescript
-        run: |
-          npm ci
-          npm run build
+        run: npm ci
+
+      # tsup builds the .d.ts files in a worker thread created without
+      # resourceLimits (tsup 8.5.1, dist/index.js:1521), so the worker gets
+      # Node's default heap ceiling: 4144 MB on Node 20 here. That worker died
+      # with ERR_WORKER_OUT_OF_MEMORY on main in run 46503949715 (2026-11-30),
+      # on the same TypeScript commit (548e653) that had built green in PR run
+      # 46489262985 eighty minutes earlier. The TypeScript SDK's own CI hit
+      # the same OOM in four runs and sets this ceiling on its Build steps
+      # (its PR #81). The worker inherits --max-old-space-size from
+      # NODE_OPTIONS. 6144 MB is a ceiling, not a reservation, and fits the
+      # 16 GB of a public repo's ubuntu-latest. tests/test_ci_cross_language.py
+      # pins it.
+      - name: Build the TypeScript SDK
+        working-directory: uvd-x402-sdk-typescript
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: npm run build
 
       # The conformance vectors must be the SAME FILE, byte for byte, in both
       # packages. A PR that edits this repo's copy alone fails here.
