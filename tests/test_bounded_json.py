@@ -125,6 +125,28 @@ def test_objects_count_like_arrays():
         loads_bounded(json.dumps(doc), max_depth=2)
 
 
+def _refuse(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def test_parse_constant_and_object_pairs_hook_reach_json_loads():
+    """For a reader that must refuse NaN or see a key given twice (`discovery`)."""
+    assert loads_bounded('{"a": NaN}')["a"] != loads_bounded('{"a": NaN}')["a"]
+    with pytest.raises(ValueError, match="NaN is not JSON"):
+        loads_bounded('{"a": NaN}', parse_constant=_refuse)
+    assert loads_bounded('{"a": 1, "a": 2}', object_pairs_hook=list) == [("a", 1), ("a", 2)]
+    assert loads_bounded('{"a": 1, "a": 2}') == {"a": 2}
+
+
+def test_the_bounds_still_apply_with_hooks():
+    with pytest.raises(JSONBoundsError) as err:
+        loads_bounded(json.dumps(nested(4)), max_depth=3, object_pairs_hook=list)
+    assert err.value.reason == "too-deep"
+    with pytest.raises(JSONBoundsError) as err:
+        loads_bounded('{"a": "xxxx"}', max_bytes=4, parse_constant=_refuse)
+    assert err.value.reason == "too-large"
+
+
 @pytest.mark.parametrize(
     "text",
     [

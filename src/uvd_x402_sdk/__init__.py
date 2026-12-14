@@ -327,6 +327,9 @@ from uvd_x402_sdk.discovery import (
     MAX_SEARCH_LEN,
     METHOD_FILTERS,
     TIER_FILTERS,
+    RegistrationKind,
+    RegistrationOutcome,
+    classify_registration,
 )
 
 # Live traffic stream (GET /events, SSE)
@@ -755,6 +758,9 @@ __all__ = [
     "MAX_SEARCH_LEN",
     "METHOD_FILTERS",
     "TIER_FILTERS",
+    "RegistrationKind",
+    "RegistrationOutcome",
+    "classify_registration",
     # Live traffic stream (GET /events, SSE)
     "EVENT_KINDS",
     "TrafficEvent",

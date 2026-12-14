@@ -2455,8 +2455,8 @@ async with BazaarClient() as bazaar:
     cheap = await bazaar.list_resources(max_price_usd="0.05", method="POST", has_input_schema=True)
     others = await bazaar.list_resources(exclude_host=["spam.example", "ads.example"])  # one comma-separated value
 
-    # Register your own resource
-    await bazaar.register_resource(
+    # Register your own resource (the answer comes back read, see below)
+    outcome = await bazaar.register(
         url="https://api.example.com/data",
         resource_type="http",
         description="Premium data API",
@@ -2472,6 +2472,35 @@ async with BazaarClient() as bazaar:
 ```
 
 `q` is capped at `MAX_SEARCH_LEN` (400) characters by default; `BazaarClient(max_search_len=128)` matches x402-rs 2.46.1, `None` leaves the length to the server.
+
+### Reading the answer of a registration (`register`, 0.116.0)
+
+A `409` from `POST /discovery/register` is not one answer. On x402-rs 2.60.4 and later a NEW URL gets `409` with `errorCode: catalog_full` once the catalog holds `catalog.maxRegistered` listings, and nothing is listed. Since 2.60.0 a URL already held is re-registered (`200`) or refused with a `reregistration_*` code; only older facilitators answer the plain duplicate `409` (`"error": "Resource already registered"`, no `errorCode`). A caller that counts every `409` as "already listed" reports a full catalog as a success.
+
+`BazaarClient.register(...)` takes the same arguments and sends the same request as `register_resource`, and returns a `RegistrationOutcome` instead of raising on a `409`:
+
+| `outcome.kind` | Answer | `outcome.ok` |
+|---|---|---|
+| `registered` | `201`, a new listing | yes |
+| `reregistered` | `200`, a re-registration accepted (`outcome.updated`) | yes |
+| `already_registered` | `409` without `errorCode`, `error` exactly `"Resource already registered"` | yes |
+| `catalog_full` | `409 catalog_full` (`outcome.limit`) | no |
+| `reregistration_refused` | `409` with one of the six `reregistration_*` codes (`outcome.error_code`) | no |
+| `unknown` | any other `409` (no JSON object, another `error`, an unknown, `null` or malformed `errorCode`, a field given twice), or another 2xx (`outcome.reason`) | no |
+
+```python
+from uvd_x402_sdk import RegistrationKind
+
+outcome = await bazaar.register(url=..., accepts=[...], extensions=extensions)
+if outcome.ok:
+    ...  # listed
+elif outcome.kind is RegistrationKind.CATALOG_FULL:
+    ...  # nothing listed, and retrying does not help until the catalog has room
+else:
+    log.warning("not listed: %s %s", outcome.error_code, outcome.reason)  # outcome.body has the rest
+```
+
+Every other status raises as before: `httpx.HTTPStatusError` for a `400`, the `404` / `422` / `429` of a refused re-registration (read `Retry-After` from `exc.response`) or a `5xx`. A caller that sends the request itself reads the answer with `classify_registration(status_code, body_bytes)`. `register_resource` still sends and returns what it did, with a `DeprecationWarning`.
 
 ### Declaring the endpoint in the 402 (`bazaar` extension)
 
@@ -2494,11 +2523,11 @@ body = create_402_response_v2("0.01", config, resource={"url": "https://api.exam
 
 The two historical shapes (`input_schema` alone, or `method` + `query_params`) come out unchanged; `info=True` gives them the spec shape too.
 
-The same block declares the endpoint when you register it. `register_resource(..., extensions=extensions)` sends it as `extensions` in the body of `POST /discovery/register`; x402-rs keeps it as given, its listing carries `hasInputSchema: true`, and its health prober calls the endpoint with the declared method and example body. Without `extensions` the body is the one sent before.
+The same block declares the endpoint when you register it. `register(..., extensions=extensions)` (or the deprecated `register_resource`) sends it as `extensions` in the body of `POST /discovery/register`; x402-rs keeps it as given, its listing carries `hasInputSchema: true`, and its health prober calls the endpoint with the declared method and example body. Without `extensions` the body is the one sent before.
 
 ```python
 async with BazaarClient() as bazaar:
-    await bazaar.register_resource(
+    await bazaar.register(
         url="https://api.example.com/search",
         description="Search the web in natural language",
         accepts=[{
