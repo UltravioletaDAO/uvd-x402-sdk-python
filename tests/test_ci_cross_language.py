@@ -18,9 +18,8 @@ Each rule below returns what it finds wrong in the workflow's text. The real fil
 asserts the exact set of rules that catch it: a rule that stops catching its mutation guards
 nothing.
 
-* ``build_has_heap_ceiling`` -- no step of the job runs ``npm run build`` (the harness imports
-  ``dist/``), or one does with a ``NODE_OPTIONS`` (workflow < job < step ``env``) whose heap
-  ceiling Node would not set to at least ``HEAP_CEILING_MB``.
+* ``build_has_heap_ceiling`` flags a job with no ``npm run build`` step (the harness imports
+  ``dist/``) and any build step without the TypeScript SDK's exact ``NODE_OPTIONS`` value.
 * ``no_skip_path`` -- ``continue-on-error`` (anything but ``false``) or an ``if`` on the job or
   any of its steps. The job's own comment says it has no skip path; a red conformance job turned
   green by ``continue-on-error`` checks nothing.
@@ -28,7 +27,6 @@ nothing.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -40,31 +38,9 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
 
 JOB = "cross-language"
-# The TypeScript SDK's value on its own Build steps (uvd-x402-sdk-typescript PR #81). A ceiling,
-# not a reservation: Node only takes what the build uses; a public repo's ubuntu-latest has 16 GB.
-HEAP_CEILING_MB = 6144
-
-# How Node 20.20.2 reads the heap ceiling out of NODE_OPTIONS, measured option by option: words
-# joined by `-` or `_` in any mix, lower case only (`--MAX-OLD-SPACE-SIZE=` "is not allowed in
-# NODE_OPTIONS"), the value after `=` as ASCII digits (leading zeros fine; `6144MB`, Arabic-Indic
-# digits and the space-separated form `--max-old-space-size 6144` exit 9), and the LAST
-# occurrence wins, whatever its spelling.
-_CEILING_FLAG = re.compile(r"--max[-_]old[-_]space[-_]size(?:=(?P<value>.*))?")
-_ASCII_DIGITS = re.compile(r"[0-9]+")
-
-
-def heap_ceiling_mb(node_options: str | None) -> int | None:
-    """The old-space ceiling Node takes from this NODE_OPTIONS; None if absent or refused."""
-    value: str | None = None
-    found = False
-    for token in (node_options or "").split():
-        match = _CEILING_FLAG.fullmatch(token)
-        if match:
-            found = True
-            value = match["value"]
-    if not found or value is None or not _ASCII_DIGITS.fullmatch(value):
-        return None
-    return int(value)
+# Match the TypeScript SDK's Build steps (uvd-x402-sdk-typescript PR #81). An additional
+# option can override this ceiling, even when the later flag is quoted inside NODE_OPTIONS.
+CEILING = "--max-old-space-size=6144"
 
 
 def _load(text: str) -> dict[str, Any]:
@@ -98,18 +74,11 @@ def build_has_heap_ceiling(text: str) -> list[str]:
             f"no step of `{JOB}` runs `npm run build`: the harness imports the TS SDK's dist/"
         )
     for step in builds:
-        env = {
-            **(workflow.get("env") or {}),
-            **(job.get("env") or {}),
-            **(step.get("env") or {}),
-        }
-        options = env.get("NODE_OPTIONS")
-        ceiling = heap_ceiling_mb(None if options is None else str(options))
-        if ceiling is None or ceiling < HEAP_CEILING_MB:
+        options = (step.get("env") or {}).get("NODE_OPTIONS")
+        if options != CEILING:
             problems.append(
-                f"step {_label(step)} builds with NODE_OPTIONS={options!r}: Node's heap ceiling "
-                f"would be {ceiling or 'its default'} MB, under {HEAP_CEILING_MB} "
-                "(tsup's DTS worker OOM)"
+                f"step {_label(step)} has NODE_OPTIONS={options!r}; expected {CEILING!r} "
+                "on the build step to avoid tsup's DTS worker OOM"
             )
     return problems
 
@@ -154,47 +123,11 @@ class TestTheWorkflow:
         assert with_options == ["Build the TypeScript SDK"]
 
 
-class TestHeapCeilingReader:
-    """What Node 20.20.2 did with each NODE_OPTIONS (heap_size_limit = old space + 48 MB young)."""
-
-    @pytest.mark.parametrize(
-        ("node_options", "ceiling"),
-        [
-            ("--max-old-space-size=6144", 6144),
-            ("--max_old_space_size=6144", 6144),
-            ("--max-old_space-size=6144", 6144),
-            ("  --max-old-space-size=6144  ", 6144),
-            ("--max-old-space-size=06144", 6144),
-            ("--max-semi-space-size=64 --max-old-space-size=6144", 6144),
-            # The last one wins, whatever its spelling.
-            ("--max-old-space-size=6144 --max_old_space_size=1024", 1024),
-            ("--max_old_space_size=1024 --max-old-space-size=6144", 6144),
-            ("--max-old-space-size=6144 --max-old-space-size=1024", 1024),
-            # Node exits 9 on these: no ceiling is set, the build never starts.
-            ("--max-old-space-size 6144", None),
-            ("--max-old-space-size=6144MB", None),
-            ("--max-old-space-size=\u0666\u0661\u0664\u0664", None),
-            ("--MAX-OLD-SPACE-SIZE=6144", None),
-            ("--max-old-space-size=6144 --max-old-space-size", None),
-            ("--max-old-space-sizes=6144", None),
-            # Node prints "out of bounds" for this one and runs on its default (4144 MB), exit 0.
-            ("--max-old-space-size=", None),
-            # Nothing that names the ceiling: Node's default.
-            ("", None),
-            (None, None),
-            ("--max-semi-space-size=64", None),
-        ],
-    )
-    def test_reads_what_node_reads(self, node_options: str | None, ceiling: int | None) -> None:
-        assert heap_ceiling_mb(node_options) == ceiling
-
-
 def _replace(text: str, old: str, new: str) -> str:
     assert text.count(old) == 1, f"the mutation's anchor is not in ci.yml once: {old!r}"
     return text.replace(old, new)
 
 
-CEILING = "--max-old-space-size=6144"
 STEP_ENV = f"        env:\n          NODE_OPTIONS: {CEILING}\n"
 BUILD_STEP = (
     "      - name: Build the TypeScript SDK\n"
@@ -247,6 +180,50 @@ MUTATIONS: dict[str, tuple[Callable[[str], str], set[str]]] = {
         lambda t: _replace(t, CEILING, f"{CEILING} --max_old_space_size=1024"),
         {"build_has_heap_ceiling"},
     ),
+    "a later quoted flag lowers it to 2048": (
+        lambda t: _replace(t, CEILING, f'{CEILING} "--max-old-space-size=2048"'),
+        {"build_has_heap_ceiling"},
+    ),
+    "a tab between flags": (
+        lambda t: _replace(t, CEILING, f'"--max-old-space-size=1024\\t{CEILING}"'),
+        {"build_has_heap_ceiling"},
+    ),
+    "a higher ceiling changes the literal": (
+        lambda t: _replace(t, CEILING, "--max-old-space-size=8192"),
+        {"build_has_heap_ceiling"},
+    ),
+    "underscores change the flag name": (
+        lambda t: _replace(t, CEILING, "--max_old_space_size=6144"),
+        {"build_has_heap_ceiling"},
+    ),
+    "uppercase changes the flag name": (
+        lambda t: _replace(t, CEILING, "--MAX-OLD-SPACE-SIZE=6144"),
+        {"build_has_heap_ceiling"},
+    ),
+    "Unicode digits change the value": (
+        lambda t: _replace(t, CEILING, "--max-old-space-size=\u0666\u0661\u0664\u0664"),
+        {"build_has_heap_ceiling"},
+    ),
+    "a leading space inside the value": (
+        lambda t: _replace(t, CEILING, f'" {CEILING}"'),
+        {"build_has_heap_ceiling"},
+    ),
+    "an empty value": (
+        lambda t: _replace(t, CEILING, "''"),
+        {"build_has_heap_ceiling"},
+    ),
+    "a null value": (
+        lambda t: _replace(t, CEILING, "null"),
+        {"build_has_heap_ceiling"},
+    ),
+    "the ceiling is inherited from the job": (
+        lambda t: _replace(
+            _replace(t, STEP_ENV, ""),
+            JOB_HEADER,
+            JOB_HEADER + f"    env:\n      NODE_OPTIONS: {CEILING}\n",
+        ),
+        {"build_has_heap_ceiling"},
+    ),
     "no build at all": (
         lambda t: _replace(t, BUILD_STEP, ""),
         {"build_has_heap_ceiling"},
@@ -279,15 +256,7 @@ MUTATIONS: dict[str, tuple[Callable[[str], str], set[str]]] = {
 
 # Not mistakes: each must break no rule.
 EQUIVALENTS: dict[str, Callable[[str], str]] = {
-    "underscores, as Node also reads them": lambda t: _replace(
-        t, CEILING, "--max_old_space_size=6144"
-    ),
-    "a higher ceiling": lambda t: _replace(t, CEILING, "--max-old-space-size=8192"),
-    "the ceiling on the job instead of the step": lambda t: _replace(
-        _replace(t, STEP_ENV, ""),
-        JOB_HEADER,
-        JOB_HEADER + f"    env:\n      NODE_OPTIONS: {CEILING}\n",
-    ),
+    "YAML quotes preserve the value": lambda t: _replace(t, CEILING, f'"{CEILING}"'),
     "continue-on-error: false said out loud": lambda t: _replace(
         t, BUILD_STEP, BUILD_STEP + "        continue-on-error: false\n"
     ),
