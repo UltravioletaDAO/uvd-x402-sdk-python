@@ -617,7 +617,7 @@ def test_registries_are_immutable():
     assert isinstance(es.NEAR_ESCROW_CONTRACTS, MappingProxyType)
     assert dict(es.NEAR_ESCROW_CONTRACTS) == {
         "near:testnet": ("arras-v1b-1101.testnet",),
-        "near:mainnet": ("v1.arras-escrow.near", "v2.arras-escrow.near"),
+        "near:mainnet": ("v1.arras-escrow.near", "v2.arras-escrow.near", "v3.arras-escrow.near"),
     }
     assert isinstance(es.NEAR_ESCROW_TOKENS, MappingProxyType)
     assert dict(es.NEAR_ESCROW_TOKENS) == {

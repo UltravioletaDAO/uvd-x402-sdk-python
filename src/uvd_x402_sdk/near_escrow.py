@@ -1,4 +1,4 @@
-"""Arras v1 and v2: offline NEP-366 signing, in atomic units and nanoseconds.
+"""Arras v1, v2 and v3: offline NEP-366 signing, in atomic units and nanoseconds.
 
 Only registered escrow contracts are signed. Read operator scope and advertised
 support from trusted facilitator ``/supported`` configuration.
@@ -9,10 +9,11 @@ to this escrow and the methods they need (with a bounded gas allowance).
 
 Arras v2 (``NEAR_ESCROW_V2_CONTRACTS``) takes the v1 ``authorize`` msg plus two
 optional fields, ``dispute_deadline`` and ``operator_ticket``; v1 refuses both
-(``E03``). ``sign_operator_ticket`` is the operator's ed25519 ticket
-(arras ``contracts/escrow-v2/src/ticket.rs``). ``authorize_from_budget`` is not
-implemented here yet. Signing needs the ``near`` extra; message/id builders work
-on a base install.
+(``E03``). Arras v3 (``v3.arras-escrow.near``) is v2's code in another account,
+with other caps: it is signed as a v2 contract. ``sign_operator_ticket`` is the
+operator's ed25519 ticket (arras ``contracts/escrow-v2/src/ticket.rs``).
+``authorize_from_budget`` is not implemented here yet. Signing needs the ``near``
+extra; message/id builders work on a base install.
 """
 
 from __future__ import annotations
@@ -77,22 +78,27 @@ NEAR_ESCROW_TOKENS: Mapping[str, str] = MappingProxyType(
         "near:testnet": "3e2210e1184b45b64c8a434c0a7e7b23cc04ea7eb7a6c3c32520d03d4afcb8af",
     }
 )
-# Arras deployments this SDK signs for, isolated by network: v1 first, then v2.
+# Arras deployments this SDK signs for, isolated by network: v1 first, then v2 and v3.
+# A payment is released, refunded and reclaimed in the contract it was locked in, so a
+# contract stays here when a newer one lands.
 NEAR_ESCROW_CONTRACTS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "near:testnet": ("arras-v1b-1101.testnet",),
-        "near:mainnet": ("v1.arras-escrow.near", "v2.arras-escrow.near"),
+        "near:mainnet": ("v1.arras-escrow.near", "v2.arras-escrow.near", "v3.arras-escrow.near"),
     }
 )
-# The registered contracts that run Arras v2 (they take dispute_deadline and
+# The registered contracts that run Arras v2's code (they take dispute_deadline and
 # operator_ticket). v2.arras-escrow.near: the reviewed wasm (arras ddc5121, sha256
 # 1541525c...fa77), keyless since 2026-11-08 (arras docs/MAINNET.md 8.1, 8.8).
-# Testnet has none: the v2 rehearsal contract takes a test token, not Circle's USDC
-# (MAINNET.md 8.6), and the earlier one predates the review.
+# v3.arras-escrow.near: that same wasm in a new account whose `new` and operator carry
+# the owner's decisions 372 and 373 (arras 4ff92db8, docs/MAINNET.md 10.1); its
+# get_config answers version "arras-v2". Testnet has none: the v2 rehearsal contract
+# takes a test token, not Circle's USDC (MAINNET.md 8.6), and the earlier one predates
+# the review; v3's rehearsal (10.6) is not registered either.
 NEAR_ESCROW_V2_CONTRACTS: Mapping[str, tuple[str, ...]] = MappingProxyType(
     {
         "near:testnet": (),
-        "near:mainnet": ("v2.arras-escrow.near",),
+        "near:mainnet": ("v2.arras-escrow.near", "v3.arras-escrow.near"),
     }
 )
 # arras contracts/escrow-v2/src/ticket.rs:25
@@ -560,7 +566,11 @@ class NearEscrowDelegateOptions:
 
 
 def near_escrow_contract_version(network: str, contract: str) -> str:
-    """``"v1"`` or ``"v2"`` for a registered Arras contract; ValueError otherwise."""
+    """``"v1"`` or ``"v2"`` for a registered Arras contract; ValueError otherwise.
+
+    The version names the code a contract runs, not its account: ``v3.arras-escrow.near``
+    runs v2's code and answers ``"v2"``.
+    """
     if not isinstance(network, str) or network not in NEAR_ESCROW_TOKENS:
         raise ValueError("unsupported NEAR network: use near:mainnet or near:testnet")
     if contract not in NEAR_ESCROW_CONTRACTS[network]:

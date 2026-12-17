@@ -62,6 +62,10 @@ NEAR_ERC8004_ESCROW_VERIFIERS = MappingProxyType(
                 # reproducible wasm of arras 40eba87e (contracts/erc8004-payment-proof),
                 # get_config escrow v2.arras-escrow.near.
                 "v2.arras-escrow.near": "payment-proof.arras-escrow.near",
+                # Arras v3 (arras 4ff92db8, docs/MAINNET.md 10.1): payment-proof's wasm
+                # (40eba87e, sha256 ea430d5f...31e5a0) with new({"escrow": v3}). Released only
+                # after it is deployed and keyless on mainnet, as every row here.
+                "v3.arras-escrow.near": "payment-proof-v3.arras-escrow.near",
             }
         ),
         "near:testnet": MappingProxyType(

@@ -1004,6 +1004,8 @@ def test_proof_verifier_is_network_bound_before_key(network, kind):
 # registers it. The tests of the data patch itself (a row filled, or None) still patch the table,
 # with a fictitious account (V2_VERIFIER) or None.
 PAYMENT_PROOF = "payment-proof.arras-escrow.near"
+# v3's verifier (0.117.0): tests/test_near_erc8004_v3.py.
+PAYMENT_PROOF_V3 = "payment-proof-v3.arras-escrow.near"
 V2_VERIFIER = "v2-verifier.example.near"
 V1_VERIFIER = erc.NEAR_ERC8004_CONTRACTS["near:mainnet"]["verifier"]
 
@@ -1068,6 +1070,7 @@ def test_every_registered_escrow_has_a_verifier_row():
     assert dict(erc.NEAR_ERC8004_ESCROW_VERIFIERS["near:mainnet"]) == {
         "v1.arras-escrow.near": "erc8004-verifier.arras-escrow.near",
         "v2.arras-escrow.near": PAYMENT_PROOF,
+        "v3.arras-escrow.near": PAYMENT_PROOF_V3,
     }
     assert dict(erc.NEAR_ERC8004_ESCROW_VERIFIERS["near:testnet"]) == {
         "arras-v1b-1101.testnet": "erc8004-verifier.arras-dev.testnet",
@@ -1083,8 +1086,9 @@ def test_every_registered_escrow_has_a_verifier_row():
         )
         # A verifier reads one escrow: no account is the verifier of two.
         assert len(set(rows.values())) == len(rows)
+        # Each contract that runs v2's code is rated by a payment-proof verifier of its own.
         for escrow in es.NEAR_ESCROW_V2_CONTRACTS[network]:
-            assert rows[escrow] == PAYMENT_PROOF
+            assert rows[escrow] in (PAYMENT_PROOF, PAYMENT_PROOF_V3)
     with pytest.raises(TypeError):
         erc.NEAR_ERC8004_ESCROW_VERIFIERS["near:mainnet"]["v2.arras-escrow.near"] = V2_VERIFIER
 
@@ -1287,7 +1291,7 @@ def test_a_verifier_config_read_from_another_verifier_is_refused(monkeypatch):
     "escrow",
     [
         "arras-v1b-1101.testnet",
-        "v3.arras-escrow.near",
+        "v4.arras-escrow.near",
         "evil-sink.near",
         "V2.arras-escrow.near",
         "v2.arras-escrow.near ",
@@ -1444,7 +1448,7 @@ def test_v2_payments_are_rated_by_payment_proof():
     # module's object, so one would fail for every mutant (test_near_erc8004_api pins them).
     assert erc.near_erc8004_verifier("near:mainnet", V2_ESCROW) == PAYMENT_PROOF
     assert erc.near_erc8004_verifier("near:mainnet", V1_ESCROW) == V1_VERIFIER
-    assert erc._verifiers("near:mainnet") == {V1_VERIFIER, PAYMENT_PROOF}
+    assert erc._verifiers("near:mainnet") == {V1_VERIFIER, PAYMENT_PROOF, PAYMENT_PROOF_V3}
     assert erc._verifiers("near:testnet") == {"erc8004-verifier.arras-dev.testnet"}
     # v2 is a mainnet row only: testnet has no v2 escrow and no second verifier.
     with pytest.raises(ValueError, match="registered Arras contract"):

@@ -16,6 +16,7 @@ its existing API.
 | --- | --- | --- |
 | `near:mainnet` | `v1.arras-escrow.near` | `erc8004-verifier.arras-escrow.near` |
 | `near:mainnet` | `v2.arras-escrow.near` | `payment-proof.arras-escrow.near` (0.114.0) |
+| `near:mainnet` | `v3.arras-escrow.near` | `payment-proof-v3.arras-escrow.near` (0.117.0) |
 | `near:testnet` | `arras-v1b-1101.testnet` | `erc8004-verifier.arras-dev.testnet` |
 
 **One verifier per Arras escrow.** A verifier checks payments of one escrow contract, so a task is
@@ -27,6 +28,9 @@ without an error.
 is keyless on mainnet since 2026-11-13 (code sha256
 `ea430d5fbb3bbe3b59adf5c2cd7010e00f295e6be5a37eee935c560c5431e5a0`, the reproducible wasm of arras
 `40eba87e`, `contracts/erc8004-payment-proof`); its `get_config` reads `v2.arras-escrow.near`.
+`payment-proof-v3.arras-escrow.near` is that same wasm with
+`new({"escrow": "v3.arras-escrow.near"})` (arras `4ff92db8`, `docs/MAINNET.md` 10.1): v3 runs v2's
+code, but v2's verifier reads only v2.
 A verifier is trusted by its account in this table, never by its `get_config` (both answer
 `"contract": "erc8004-arras-verifier"`, and anyone can deploy a contract that answers the same).
 `near_erc8004_verifier(network, escrow)` returns the verifier of an escrow and raises `ValueError`
@@ -119,7 +123,8 @@ from uvd_x402_sdk import (
 
 # The verifier of the Arras escrow the task was paid in (from the task's own record):
 # v1.arras-escrow.near -> erc8004-verifier.arras-escrow.near,
-# v2.arras-escrow.near -> payment-proof.arras-escrow.near.
+# v2.arras-escrow.near -> payment-proof.arras-escrow.near,
+# v3.arras-escrow.near -> payment-proof-v3.arras-escrow.near.
 task_escrow = "v1.arras-escrow.near"
 verifier = near_erc8004_verifier(network, task_escrow)
 reputation = client.get_config("reputation")
@@ -158,7 +163,8 @@ wallet returns a final outcome. It distinguishes `accepted` (decimal index),
 transaction with a null feedback result can be a refunded callback rejection.
 Pending or inconsistent outcomes raise `ValueError`. `give_feedback_with_proof`
 accepts only a registered verifier of the network (`NEAR_ERC8004_ESCROW_VERIFIERS`:
-on mainnet `erc8004-verifier.arras-escrow.near` and `payment-proof.arras-escrow.near`);
+on mainnet `erc8004-verifier.arras-escrow.near`, `payment-proof.arras-escrow.near` and
+`payment-proof-v3.arras-escrow.near`);
 another account, including the other network's verifier, raises `ValueError` before
 signing. A `new_feedback` event with another proof verifier is skipped and cannot
 substantiate an accepted proof-feedback outcome. The builder does not see the

@@ -78,6 +78,25 @@ def mutations(source):
             '"v2.arras-escrow.near": "payment-proof.arras-escrow.near",',
             '"v2.arras-escrow.near": None,',
         ),
+        # Arras v3 (0.117.0): v2's verifier or v1's in v3's row, no verifier, no row, and v2's
+        # row pointing at v3's verifier must each turn a test red.
+        (
+            '"v3.arras-escrow.near": "payment-proof-v3.arras-escrow.near",',
+            '"v3.arras-escrow.near": "payment-proof.arras-escrow.near",',
+        ),
+        (
+            '"v3.arras-escrow.near": "payment-proof-v3.arras-escrow.near",',
+            '"v3.arras-escrow.near": "erc8004-verifier.arras-escrow.near",',
+        ),
+        (
+            '"v3.arras-escrow.near": "payment-proof-v3.arras-escrow.near",',
+            '"v3.arras-escrow.near": None,',
+        ),
+        ('"v3.arras-escrow.near": "payment-proof-v3.arras-escrow.near",', ""),
+        (
+            '"v2.arras-escrow.near": "payment-proof.arras-escrow.near",',
+            '"v2.arras-escrow.near": "payment-proof-v3.arras-escrow.near",',
+        ),
         # The payment's escrow (0.114.0): each site that checks it, made to check nothing or the
         # wrong verifier.
         (
@@ -241,6 +260,7 @@ def child():
                 "--disable-warnings",
                 str(ROOT / "tests/test_near_erc8004.py"),
                 str(ROOT / "tests/test_near_erc8004_receipts.py"),
+                str(ROOT / "tests/test_near_erc8004_v3.py"),
             ]
         )
     )
