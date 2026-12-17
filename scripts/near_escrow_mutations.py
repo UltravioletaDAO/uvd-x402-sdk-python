@@ -17,6 +17,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "src/uvd_x402_sdk/near_escrow.py"
+# Mainnet's row of NEAR_ESCROW_CONTRACTS as the source writes it.
+V1, V2, V3 = '"v1.arras-escrow.near"', '"v2.arras-escrow.near"', '"v3.arras-escrow.near"'
+MAINNET_ROW = f'"near:mainnet": ({V1}, {V2}, {V3}),'
 
 
 def mutations(source: str):
@@ -75,21 +78,22 @@ def mutations(source: str):
             '"Arras v2 authorize_from_budget is not implemented in this SDK yet")',
             "return {}",
         ),
-        # The mainnet row: v1 first (old readers take [0]), v2 signable, immutable.
+        # The mainnet row: v1 first (old readers take [0]), v2 and v3 signable, immutable.
+        (MAINNET_ROW, f'"near:mainnet": ({V1},),'),
+        (MAINNET_ROW, f'"near:mainnet": ({V2}, {V1}, {V3}),'),
+        (MAINNET_ROW, f'"near:mainnet": [{V1}, {V2}, {V3}],'),
+        # Arras v3 (0.117.0): dropped, in v2's place, first, and added to testnet.
+        (MAINNET_ROW, f'"near:mainnet": ({V1}, {V2}),'),
+        (MAINNET_ROW, f'"near:mainnet": ({V1}, {V3}),'),
+        (MAINNET_ROW, f'"near:mainnet": ({V3}, {V1}, {V2}),'),
+        ('("arras-v1b-1101.testnet",)', f'("arras-v1b-1101.testnet", {V3})'),
+        # Arras v2: registry, version, msg fields and the operator ticket. v3 runs v2's code.
         (
-            '"near:mainnet": ("v1.arras-escrow.near", "v2.arras-escrow.near"),',
-            '"near:mainnet": ("v1.arras-escrow.near",),',
+            '("v2.arras-escrow.near", "v3.arras-escrow.near")',
+            '["v2.arras-escrow.near", "v3.arras-escrow.near"]',
         ),
-        (
-            '"near:mainnet": ("v1.arras-escrow.near", "v2.arras-escrow.near"),',
-            '"near:mainnet": ("v2.arras-escrow.near", "v1.arras-escrow.near"),',
-        ),
-        (
-            '"near:mainnet": ("v1.arras-escrow.near", "v2.arras-escrow.near"),',
-            '"near:mainnet": ["v1.arras-escrow.near", "v2.arras-escrow.near"],',
-        ),
-        # Arras v2: registry, version, msg fields and the operator ticket.
-        ('("v2.arras-escrow.near",)', '["v2.arras-escrow.near"]'),
+        ('("v2.arras-escrow.near", "v3.arras-escrow.near")', '("v2.arras-escrow.near",)'),
+        ('("v2.arras-escrow.near", "v3.arras-escrow.near")', '("v3.arras-escrow.near",)'),
         (
             'return "v2" if contract in NEAR_ESCROW_V2_CONTRACTS[network] else "v1"',
             'return "v2"',
@@ -173,6 +177,7 @@ def child():
                 "no:cacheprovider",
                 str(ROOT / "tests/test_near_escrow.py"),
                 str(ROOT / "tests/test_near_escrow_v2.py"),
+                str(ROOT / "tests/test_near_escrow_v3.py"),
             ]
         )
     )

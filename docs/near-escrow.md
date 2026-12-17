@@ -8,12 +8,19 @@ Use contract and operator IDs from trusted `GET /supported` configuration for th
 `scheme: escrow`, `near:mainnet` or `near:testnet` entry (`extra.nearEscrow.contracts` and
 `operatorIds`). `NEAR_ESCROW_CONTRACTS` is an immutable registry of contracts this SDK will sign for,
 v1 first: `near:testnet` contains only `arras-v1b-1101.testnet`; `near:mainnet` contains
-`v1.arras-escrow.near` and `v2.arras-escrow.near`. `NEAR_ESCROW_V2_CONTRACTS` is the subset that
-runs Arras v2: `v2.arras-escrow.near` (the reviewed wasm, arras `ddc5121`, sha256
-`1541525c...fa77`, keyless since 2026-11-08), and none on testnet: the v2 rehearsal contract there
-takes a test token, not Circle's USDC (arras `docs/MAINNET.md` 8.6), and the earlier one predates the
-review. `near_escrow_contract_version(network, contract)` answers `"v1"` or `"v2"` and raises for
-anything else. The same shape as the TypeScript SDK's `NEAR_ESCROW_CONTRACTS` /
+`v1.arras-escrow.near`, `v2.arras-escrow.near` and (0.117.0) `v3.arras-escrow.near`. A contract
+stays when a newer one lands: a payment is released, refunded and reclaimed in the contract it was
+locked in. `NEAR_ESCROW_V2_CONTRACTS` is the subset that runs Arras v2's code:
+`v2.arras-escrow.near` (the reviewed wasm, arras `ddc5121`, sha256 `1541525c...fa77`, keyless since
+2026-11-08) and `v3.arras-escrow.near` (that same wasm in a new account, with the caps of the
+owner's decisions 372 and 373: 1,000 USDC per payment, 10,000 USDC of global TVL, no cap per payer,
+operator `em`'s ticket mandatory; arras `4ff92db8`, `docs/MAINNET.md` 10), and none on testnet: the
+v2 rehearsal contract there takes a test token, not Circle's USDC (arras `docs/MAINNET.md` 8.6), the
+earlier one predates the review, and v3's rehearsal (10.6) is not registered.
+`near_escrow_contract_version(network, contract)` answers `"v1"` or `"v2"` (the code a contract
+runs, not its account: v3 answers `"v2"`) and raises for anything else. The caps live on chain: the
+SDK has none of its own, and v3 refuses a payment over them (the amount comes back). The same shape
+as the TypeScript SDK's `NEAR_ESCROW_CONTRACTS` /
 `NEAR_ESCROW_V2_CONTRACTS`. Authorization and every lifecycle method reject accounts outside the
 selected network row before accessing the signer. `NEAR_ESCROW_TOKENS` is immutable too. Check
 advertised support before submitting; callers still select the contract explicitly.
@@ -314,7 +321,8 @@ SDK yet: the `budget` msg, `authorize_from_budget`, the dispute methods and the 
 (`get_budget`, `compute_budget_payment_id`). A v2 payment is rated through ERC-8004 with v2's own
 verifier (0.114.0): `near_erc8004.near_erc8004_verifier("near:mainnet", "v2.arras-escrow.near")` is
 `payment-proof.arras-escrow.near`; pass the payment's `escrow=` to the proof builders and signing
-so a v1 verifier is refused before signing (`docs/near-erc8004.md`).
+so a v1 verifier is refused before signing (`docs/near-erc8004.md`). A v3 payment has its own
+verifier too (0.117.0): `payment-proof-v3.arras-escrow.near`, never v2's.
 
 ## Reproducible conformance
 

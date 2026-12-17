@@ -606,7 +606,8 @@ def test_v2_registry():
     assert isinstance(es.NEAR_ESCROW_V2_CONTRACTS, MappingProxyType)
     assert dict(es.NEAR_ESCROW_V2_CONTRACTS) == {
         "near:testnet": (),
-        "near:mainnet": ("v2.arras-escrow.near",),
+        # v3.arras-escrow.near runs v2's code (0.117.0, test_near_escrow_v3.py).
+        "near:mainnet": ("v2.arras-escrow.near", "v3.arras-escrow.near"),
     }
     assert es.NEAR_ESCROW_V2_CONTRACTS.keys() == es.NEAR_ESCROW_TOKENS.keys()
     with pytest.raises(TypeError):
@@ -614,7 +615,11 @@ def test_v2_registry():
     with pytest.raises(TypeError):
         es.NEAR_ESCROW_V2_CONTRACTS["near:mainnet"][0] = "evil-sink.near"
     # NEAR_ESCROW_CONTRACTS is every contract the SDK signs for, v1 first; v2 is a subset.
-    assert es.NEAR_ESCROW_CONTRACTS["near:mainnet"] == ("v1.arras-escrow.near", V2_MAINNET)
+    assert es.NEAR_ESCROW_CONTRACTS["near:mainnet"] == (
+        "v1.arras-escrow.near",
+        V2_MAINNET,
+        "v3.arras-escrow.near",
+    )
     for network in es.NEAR_ESCROW_TOKENS:
         v1 = es.NEAR_ESCROW_CONTRACTS[network][0]
         assert es.near_escrow_contract_version(network, v1) == "v1"
@@ -629,7 +634,7 @@ def test_v2_registry():
         ("near:testnet", V2_TESTNET_REHEARSAL),
         ("near:testnet", CONTRACT),
         ("near:testnet", "arras-v2-1103.testnet"),
-        ("near:mainnet", "v3.arras-escrow.near"),
+        ("near:mainnet", "v4.arras-escrow.near"),
         ("near:mainnet", "V2.arras-escrow.near"),
         ("near:MAINNET", V2_MAINNET),
         ("near", V2_MAINNET),
@@ -709,7 +714,7 @@ def test_the_network_is_refused_before_the_accounts(method):
         ("near:mainnet", " v2.arras-escrow.near"),
         ("near:mainnet", "v2.arras-escrow.near "),
         ("near:mainnet", "v2.arras-escrow.near\n"),
-        ("near:mainnet", "v3.arras-escrow.near"),
+        ("near:mainnet", "v4.arras-escrow.near"),
         ("near:mainnet", "v2.ａｒｒａｓ-escrow.near"),
         ("near:mainnet", "v2.arras-v2e-1107.testnet"),
         ("near:testnet", "v2.arras-escrow.near"),
