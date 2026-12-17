@@ -20,7 +20,7 @@ earlier one predates the review, and v3's rehearsal (10.6) is not registered.
 `near_escrow_contract_version(network, contract)` answers `"v1"` or `"v2"` (the code a contract
 runs, not its account: v3 answers `"v2"`) and raises for anything else. The caps live on chain: the
 SDK has none of its own, and v3 refuses a payment over them (the amount comes back). The same shape
-as the TypeScript SDK's `NEAR_ESCROW_CONTRACTS` /
+(TypeScript does not list v3 yet) as the TypeScript SDK's `NEAR_ESCROW_CONTRACTS` /
 `NEAR_ESCROW_V2_CONTRACTS`. Authorization and every lifecycle method reject accounts outside the
 selected network row before accessing the signer. `NEAR_ESCROW_TOKENS` is immutable too. Check
 advertised support before submitting; callers still select the contract explicitly.
@@ -306,6 +306,13 @@ to nothing else (`ContractNotServed`, `src/chain/near/escrow.rs:888-891`); and i
 `deny_unknown_fields` and only the v1 keys (`src/chain/near/escrow.rs:575-590`), so it refuses a msg
 with `dispute_deadline` or `operator_ticket`. With v2 added to that list, a v1-shaped msg reaches v2
 through an operator without `ticket_pubkey`; with a ticket, the parser must accept the v2 fields too.
+
+**v3 (0.117.0)** is signed like v2, with v3 as the receiver. Two differences for whoever pays
+through it. First, `em` on v3 has a `ticket_pubkey` (arras `docs/MAINNET.md` 10.1), so a payment
+without `operator_ticket` comes back with `E53`. Second, the facilitator's parser above (unchanged
+at x402-rs `f7543fec`) refuses a msg with one, so no v3 payment through `em` relays until x402-rs
+accepts the v2 fields and lists v3 in `NEAR_ESCROW_CONTRACTS_MAINNET` (10.8). Lifecycle on v3 is
+signed by `em-capturer-v3.arras-escrow.near` (10.1), not v2's capturer.
 
 Lifecycle on v2 is the v1 wire: `release`, `refund`, `reclaim`, `withdraw`, `withdraw_for` keep
 their names and arguments (`lifecycle.rs:17-91`, `withdraw.rs:19-26`; withdraw callbacks 10 + 10
