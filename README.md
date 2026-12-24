@@ -2079,7 +2079,7 @@ only (`EIP155:8453` or `eip155:0x2105` are not Base).
 > Name Base as `"base"`. The old `"base-mainnet"` spelling is rejected by the facilitator
 > (`400 Invalid network`); the SDK now rewrites it for you, but new code should use `"base"`.
 
-The writes (`submit_feedback`, the relayed and Solana `prepare_*` / `submit_*`, `revoke_feedback`, `append_response`, `register_agent`) answer an HTTP error without raising, except `register_agent(use_async_transport=True)`, which raises `httpx.HTTPStatusError` as before (and `RegistrationPendingError` when the wait times out). Otherwise they answer `success=False` with `error="Facilitator error: <status> - <body>"`, plus `status_code` (the HTTP status) and `retry_after` (the `Retry-After` in seconds, from seconds or an HTTP-date, not clamped; `None` when absent or unreadable). Both are `None` on success and when no answer came back.
+The writes (`submit_feedback`, the relayed and Solana `prepare_*` / `submit_*`, `revoke_feedback`, `register_agent`) answer an HTTP error without raising, except `register_agent(use_async_transport=True)`, which raises `httpx.HTTPStatusError` as before (and `RegistrationPendingError` when the wait times out). Otherwise they answer `success=False` with `error="Facilitator error: <status> - <body>"`, plus `status_code` (the HTTP status) and `retry_after` (the `Retry-After` in seconds, from seconds or an HTTP-date, not clamped; `None` when absent or unreadable). Both are `None` on success and when no answer came back.
 
 On EVM networks, agent IDs are sequential `uint256` integers. On Solana, agent IDs are base58 pubkey strings (NFT asset addresses). The `AgentId` type (`Union[int, str]`) handles both.
 
@@ -2107,16 +2107,10 @@ async with Erc8004Client() as client:
         tag1="quality",
         proof=settle_response.proof_of_payment,
     )
-
-    # Respond to feedback (agents only)
-    # seal_hash is required for Solana, optional for EVM
-    await client.append_response(
-        network="ethereum",
-        agent_id=42,
-        feedback_index=1,
-        response_text="Thank you for your feedback!",
-    )
 ```
+
+To respond to feedback, see
+[Responses the chain attributes to the responder](#responses-the-chain-attributes-to-the-responder).
 
 ### Ratings the chain attributes to the rater
 
@@ -2201,9 +2195,105 @@ there, and `prepare` answers 400.
 
 Requires facilitator v1.93.0+ for the mainnets (2.38.0+ for arc); base-sepolia since v1.74.0.
 
+### Responses the chain attributes to the responder
+
+A response to feedback goes through the same rail: the responder signs, the
+facilitator pays the gas, and the registry records the responder. The example needs
+`pip install "uvd-x402-sdk[reputation]" "eth-account>=0.13.6"` (the first release
+with `sign_authorization`).
+
+```python
+import time
+
+from eth_account import Account
+from eth_account.messages import encode_typed_data
+from uvd_x402_sdk import Erc8004Client, RelayAuthorizationParams
+from uvd_x402_sdk.reputation import RELAY_DELEGATES
+
+async with Erc8004Client() as client:
+    prep = await client.prepare_relayed_response(
+        network="base",
+        agent_id=18896,
+        responder=responder_address,     # who the chain will record as the author
+        client_address=rater_address,    # whose feedback is being answered
+        feedback_index=1,
+        response_uri="ipfs://QmResponse",
+    )
+    if not prep.success:
+        raise RuntimeError(prep.error)
+
+    # Read it before signing it: a wrong facilitator could send a token Permit, or
+    # somebody else's response. Integers come as strings and addresses checksummed,
+    # so responder_address and rater_address have to be checksummed.
+    typed = prep.typed_data
+    domain, message = typed["domain"], typed["message"]
+    asked = {
+        "agentId": "18896",
+        "clientAddress": rater_address,
+        "feedbackIndex": "1",
+        "responseURI": "ipfs://QmResponse",
+        "responseHash": "0x" + "00" * 32,    # no response_hash was asked for
+    }
+    if (
+        typed["primaryType"] != "RelayedAppendResponse"
+        or (domain["chainId"], domain["verifyingContract"]) != (8453, responder_address)
+        or any(message[field] != value for field, value in asked.items())
+        or int(message["deadline"]) > time.time() + 3600
+    ):
+        raise RuntimeError("the facilitator asks to sign something else")
+    signature = Account.sign_message(
+        encode_typed_data(full_message=typed), responder_key
+    ).signature.hex()
+
+    # Only while the responder's account is not delegated yet. It hands the account's
+    # code to the delegate: sign the chain and the address this SDK knows, never
+    # prep.chain_id and prep.delegate.
+    authorization = None
+    if not prep.delegated:
+        signed = Account.sign_authorization(
+            {"chainId": 8453, "address": RELAY_DELEGATES[8453], "nonce": prep.account_nonce},
+            responder_key,
+        )
+        authorization = RelayAuthorizationParams(
+            chainId=8453,
+            address=RELAY_DELEGATES[8453],
+            nonce=prep.account_nonce,
+            yParity=signed.y_parity,
+            r=f"0x{signed.r:064x}",
+            s=f"0x{signed.s:064x}",
+        )
+
+    result = await client.submit_relayed_response(
+        network="base",
+        agent_id=18896,
+        responder=responder_address,
+        client_address=rater_address,
+        feedback_index=1,
+        response_uri="ipfs://QmResponse",
+        deadline=prep.deadline,
+        nonce=prep.nonce,
+        signature=signature,
+        authorization=authorization,
+    )
+```
+
+The example takes `delegated` and `account_nonce` from the facilitator. A program
+that signs on its own should read the account's code and nonce from its own RPC
+first, as `uvd_x402_sdk.reputation` does for ratings.
+
+It works on the networks in `RELAYED_FEEDBACK_NETWORKS`. Anywhere else, Solana
+included, call the registry's `appendResponse` from your own wallet.
+
+`append_response()` is deprecated since 0.116.1 and never worked: the facilitator
+requires `clientAddress`, the method has no parameter for it, and every call
+ended in a `400` (or, since x402-rs 2.64.4, a `403` for a caller outside the
+facilitator's own stack). It now sends nothing. It still returns a
+`FeedbackResponse` with `success=False`, with an `error` that names the two
+methods above and `status_code=None`, and emits a `DeprecationWarning`.
+
 ### The whole rail in one module: `uvd_x402_sdk.reputation` (0.101.0)
 
-The example above signs `prep.digest` as the facilitator sent it. A program
+The rating example above signs `prep.digest` as the facilitator sent it. A program
 that rates people on its own should not: a compromised or misrouted facilitator
 can hand back a digest that is an EIP-7702 delegation of the rater's account to
 someone else, or a typed-data Permit. `pip install "uvd-x402-sdk[reputation]"`

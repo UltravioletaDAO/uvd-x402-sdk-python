@@ -226,7 +226,7 @@ SOLANA_RATER = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM"
 
 Call = Callable[[Erc8004Client, str], Awaitable[Any]]
 
-#: Every write of Erc8004Client (the ten of test_erc8004_retry_after.py).
+#: Every write of Erc8004Client (the nine of test_erc8004_retry_after.py).
 WRITES: dict[str, Call] = {
     "submit_feedback": lambda c, n: c.submit_feedback(n, 1, 90),
     "prepare_relayed_feedback": lambda c, n: c.prepare_relayed_feedback(n, 1, RATER, 90),
@@ -244,7 +244,6 @@ WRITES: dict[str, Call] = {
     "submit_relayed_response": lambda c, n: c.submit_relayed_response(
         n, 1, RATER, RATER, 1, "ipfs://response", deadline=1, nonce="0x01", signature="0x02"
     ),
-    "append_response": lambda c, n: c.append_response(n, 1, 1, "thanks"),
     "register_agent": lambda c, n: c.register_agent(n, "ipfs://agent"),
 }
 
