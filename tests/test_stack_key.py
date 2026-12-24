@@ -734,7 +734,8 @@ SIGNATURE = "0x" + "22" * 65
 
 # Every public coroutine of Erc8004Client that talks to the facilitator, with
 # arguments it sends as they are. `resolve_agent_uri` fetches the agent's own
-# URL (below); `wait_for_registration` is `get_register_status` in a loop.
+# URL (below); `wait_for_registration` is `get_register_status` in a loop;
+# `append_response` sends nothing (test_erc8004_append_response.py).
 ERC8004_CALLS: dict[str, tuple] = {
     "get_identity": (("base", 1), {}),
     "get_identity_by_owner": (("base", RATER), {}),
@@ -755,7 +756,6 @@ ERC8004_CALLS: dict[str, tuple] = {
         ("base", 1, RATER, RATER, 0, "https://example.invalid/r"),
         {"deadline": 1, "nonce": "0x01", "signature": SIGNATURE},
     ),
-    "append_response": (("base", 1, 0, "thanks"), {}),
     "register_agent": (("base", "https://example.invalid/agent.json"), {}),
     "register_agent_async": (("base", "https://example.invalid/agent.json"), {}),
     "get_register_status": (("job-1",), {}),
@@ -774,7 +774,7 @@ def _public_coroutines(cls) -> set:
 
 
 def test_the_erc8004_table_covers_every_route_of_the_client():
-    not_the_facilitator = {"resolve_agent_uri", "wait_for_registration"}
+    not_the_facilitator = {"resolve_agent_uri", "wait_for_registration", "append_response"}
     assert _public_coroutines(Erc8004Client) - not_the_facilitator == set(ERC8004_CALLS)
 
 

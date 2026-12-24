@@ -64,7 +64,6 @@ WRITES: dict[str, Call] = {
         "base", 1, RATER, RATER, 1, "ipfs://response",
         deadline=1, nonce="0x01", signature="0x02",
     ),
-    "append_response": lambda c: c.append_response("base", 1, 1, "thanks"),
     "register_agent": lambda c: c.register_agent("base", "ipfs://agent"),
 }
 

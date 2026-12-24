@@ -37,6 +37,7 @@ import email.utils
 import math
 import re
 import time
+import warnings
 from collections.abc import Mapping
 from datetime import timezone
 from enum import Enum
@@ -56,6 +57,14 @@ from uvd_x402_sdk.stack_key import (
 
 # ERC-8004 extension identifier
 ERC8004_EXTENSION_ID = "8004-reputation"
+
+# What Erc8004Client.append_response answers and warns with. The TypeScript SDK's
+# appendResponse carries the same text with its own method names: change both or
+# neither.
+_APPEND_RESPONSE_DEPRECATED = (
+    "append_response is deprecated and never worked: the facilitator requires a "
+    "signed response. Use prepare_relayed_response and submit_relayed_response instead."
+)
 
 # Agent ID type: EVM uses sequential uint256, Solana uses base58 pubkey strings
 AgentId = Union[int, str]
@@ -2030,11 +2039,10 @@ class Erc8004Client:
 
         The mirror of :meth:`prepare_relayed_feedback`, for the other write the
         registry accepts from anybody. ``appendResponse`` is not agent-only --
-        the registry takes it from any address -- so on the plain
-        :meth:`append_response` route the ``responder`` recorded on-chain is the
-        FACILITATOR. That does not destroy anyone's reputation the way a revoke
-        would; it ties the facilitator's on-chain identity to a third party's
-        content, which is its own kind of wrong.
+        the registry takes it from any address, and records the sender as the
+        ``responder``. Here the sender is the responder's own account, and the
+        facilitator only pays the gas. It replaces :meth:`append_response`,
+        which never worked.
 
         **v4 delegates only.** The v3 delegate accepts exactly two selectors and
         ``appendResponse`` is not one of them, so a v3 network answers 400
@@ -2159,77 +2167,47 @@ class Erc8004Client:
         x402_version: int = 1,
     ) -> FeedbackResponse:
         """
-        Append a response to existing feedback.
+        Deprecated: sends nothing and always answers ``success=False``.
 
-        .. deprecated::
-            On this route the facilitator is the AUTHOR: the registry records
-            ``msg.sender`` as the ``responder``, and that is the facilitator's
-            wallet. Where the delegate is **v4**, use
-            :meth:`prepare_relayed_response` + :meth:`submit_relayed_response`
-            instead, which record the RESPONDER. This route still works and is
-            the only one available where the delegate is still v3, since v3
-            accepts two selectors and ``appendResponse`` is not one of them.
+        .. deprecated:: 0.116.1
+            Use :meth:`prepare_relayed_response` and
+            :meth:`submit_relayed_response`, where the RESPONDER signs and the
+            facilitator pays the gas.
 
-        .. warning::
-            **This is NOT agent-only**, despite what this docstring claimed
-            until 2026-08-25. Verified on-chain on 2026-08-18: the registry
-            accepts ``appendResponse`` from ANY address. There is no
-            identity-owner check, here or in the contract. Anyone can append a
-            response to anyone's feedback, and on this route it is signed by the
-            facilitator.
+        This method never worked. ``POST /feedback/response`` requires
+        ``clientAddress`` (whose feedback is being answered), this method has no
+        parameter for it, and the facilitator answered ``400`` to every call.
+        Since x402-rs 2.64.4 that route also answers ``403`` to any caller
+        outside the facilitator's own stack.
+
+        It stays so that existing code keeps importing and calling it: the
+        signature is the same, and it reports the failure the way it always did,
+        as a :class:`FeedbackResponse` and not an exception. ``error`` names the
+        two methods above, ``network`` is the caller's, and ``status_code`` /
+        ``retry_after`` are ``None`` because no request was made. Calling it
+        again never helps. It also emits a ``DeprecationWarning`` with the same
+        text.
+
+        The signed pair works on the networks of
+        :data:`RELAYED_FEEDBACK_NETWORKS`. Anywhere else, Solana included, call
+        the registry's ``appendResponse`` from your own wallet.
 
         Args:
-            network: Network where feedback was submitted
-            agent_id: Agent ID
-            feedback_index: Index of feedback to respond to
-            response_text: Response content
-            response_uri: Optional URI to off-chain response file
-            x402_version: x402 protocol version
+            network: Copied to the answer.
+            agent_id: Ignored.
+            feedback_index: Ignored.
+            response_text: Ignored.
+            response_uri: Ignored.
+            seal_hash: Ignored.
+            x402_version: Ignored.
 
         Returns:
-            Response result
-
-        Example:
-            >>> # Agent responds to feedback
-            >>> result = await client.append_response(
-            ...     network="ethereum",
-            ...     agent_id=42,
-            ...     feedback_index=1,
-            ...     response_text="Thank you for your feedback!",
-            ... )
+            ``FeedbackResponse(success=False, error=..., network=network)``
         """
-        url = f"{self.base_url}/feedback/response"
-        payload: dict[str, Any] = {
-            "x402Version": x402_version,
-            "network": _wire(network),
-            "agentId": agent_id,
-            "feedbackIndex": feedback_index,
-            "response": response_text,
-        }
-        if response_uri:
-            payload["responseUri"] = response_uri
-        if seal_hash:
-            payload["sealHash"] = seal_hash
-
-        try:
-            response = await self._client.post(url, json=payload, **self._stack_key_kwargs())
-            response.raise_for_status()
-            return FeedbackResponse.model_validate(response.json())
-        except httpx.HTTPStatusError as e:
-            status_code, retry_after = _http_error_fields(e)
-            return FeedbackResponse(
-                success=False,
-                error=f"Facilitator error: {e.response.status_code} - {e.response.text}",
-                network=network,
-                status_code=status_code,
-                retry_after=retry_after,
-            )
-        except Exception as e:
-            return FeedbackResponse(
-                success=False,
-                error=str(e),
-                network=network,
-            )
+        warnings.warn(_APPEND_RESPONSE_DEPRECATED, DeprecationWarning, stacklevel=2)
+        return FeedbackResponse(
+            success=False, error=_APPEND_RESPONSE_DEPRECATED, network=network
+        )
 
     async def register_agent(
         self,
