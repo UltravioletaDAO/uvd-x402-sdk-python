@@ -379,6 +379,12 @@ def test_one_issuer_cannot_sign_for_another():
     assert checker.verify("Bearer " + token(other_key, claims={"iss": OTHER})).issuer == OTHER
     assert outcome(checker, "Bearer " + token(claims={"iss": OTHER})) == "signature_invalid"
     assert outcome(checker, "Bearer " + token(other_key)) == "signature_invalid"
+    good = "Bearer " + token(other_key, claims={"iss": OTHER})
+    assert asyncio.run(checker.verify_async(good)).issuer == OTHER
+    for crossed in (token(claims={"iss": OTHER}), token(other_key)):
+        with pytest.raises(bearer.BearerError) as refused:
+            asyncio.run(checker.verify_async("Bearer " + crossed))
+        assert refused.value.code == "signature_invalid"
 
 
 def test_the_lifetime_ceiling_is_each_issuer_s():
@@ -398,6 +404,7 @@ def test_the_key_set_is_read_once_while_it_is_fresh():
         clock.now = NOW + elapsed
         assert outcome(checker, "Bearer " + token()) == "ok"
     assert len(server.requests) == 1
+    assert server.requests[0].headers["accept-encoding"] == "identity"
     clock.now = NOW + bearer.JWKS_TTL_SECONDS
     assert outcome(checker, "Bearer " + token()) == "ok"
     assert len(server.requests) == 2
@@ -719,9 +726,10 @@ def test_a_download_that_never_ends_does_not_hold_the_callers(monkeypatch):
 
     assert asyncio.run(asked_async()) == "jwks_unavailable"
     # The lost download counts as a failure: a backoff, then a new one.
+    asked = len(server.requests)
     assert outcome(checker, good) == "jwks_unavailable"
     assert time.monotonic() - started < 2
-    asked = len(server.requests)
+    assert len(server.requests) == asked
     server.answer = None
     clock.now += bearer.JWKS_BACKOFF_SECONDS
     assert outcome(checker, good) == "ok"
@@ -1554,6 +1562,29 @@ MUTANTS = [
         '        if key is None:\n            raise BearerError("key_unknown")\n',
         "",
         *case("a kid the issuer does not publish"),
+    ),
+    (
+        "M85-async-issuer-keys",
+        "await self._keys[token.issuer.issuer].key_async(token.kid)",
+        "await next(iter(self._keys.values())).key_async(token.kid)",
+        test_one_issuer_cannot_sign_for_another,
+        {},
+    ),
+    (
+        "M86-accept-encoding",
+        '"Accept": "application/json", "Accept-Encoding": "identity"}',
+        '"Accept": "application/json"}',
+        test_the_key_set_is_read_once_while_it_is_fresh,
+        {},
+    ),
+    (
+        "M87-lost-download-backoff",
+        "                self._download = None\n"
+        "                self._failed_at = self._clock()\n"
+        "            if self._within(",
+        "                self._download = None\n            if self._within(",
+        test_a_download_that_never_ends_does_not_hold_the_callers,
+        {},
     ),
 ]
 
