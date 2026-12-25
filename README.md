@@ -2464,6 +2464,13 @@ response = requests.get(
 
 > **Note**: EVM-only. The SDK validates the chain is EVM type before signing.
 
+`pay_to` is signed and sent in its EIP-55 checksum form, so the header is the one
+the TypeScript SDK produces for the same payment. All lowercase or all uppercase is
+accepted. A mixed-case address whose checksum is wrong raises `ValueError` before
+anything is signed: a character was mistyped, or its case was changed. Since
+0.117.0 the same reading applies to `to` in `sign_eip3009` and to every address of
+the escrow pre-auth, its nonce and the lifecycle orders.
+
 ---
 
 ## `/accepts` Negotiation

@@ -1,5 +1,5 @@
 {
-  "_note": "Inputs of build_escrow_pre_auth (Python) / buildEscrowPreAuth (TypeScript) and the verdict both SDKs give, one field changed per case on the base config below, signed on network 'base' at the frozen 'now'. 'value' null means: chain_id absent from the network block; a fee absent (its default); the tier absent (the SDK's own); no deadline. 'signed' is the value the paymentInfo / domain carries. Python: fees and tier_timings in the escrow block; TypeScript: min_fee_bps, max_fee_bps and tiers in the network config, the deadline as reviewDeadlineSec. 'collector' is the token_collector.",
+  "_note": "Inputs of build_escrow_pre_auth (Python) / buildEscrowPreAuth (TypeScript) and the verdict both SDKs give, one field changed per case on the base config below, signed on network 'base' at the frozen 'now'. 'value' null means: chain_id absent from the network block; a fee absent (its default); the tier absent (the SDK's own); no deadline. 'signed' is the value the paymentInfo / domain / authorization carries. 'receiver' and 'payer' are the worker's and the publisher's wallets (workerWallet / payerWallet in TypeScript). Python: fees and tier_timings in the escrow block; TypeScript: min_fee_bps, max_fee_bps and tiers in the network config, the deadline as reviewDeadlineSec. 'collector' is the token_collector.",
   "now": 1790000000,
   "base_network": "base",
   "base_config": {
@@ -579,6 +579,248 @@
       "value": -9007199254740992,
       "expect": "refuse",
       "id": "deadline/088"
+    },
+    {
+      "field": "receiver",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "receiver/089"
+    },
+    {
+      "field": "receiver",
+      "value": "0xfb6916095ca1df60bb79ce92ce3ea74c37c5d359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "receiver/090"
+    },
+    {
+      "field": "receiver",
+      "value": "0xFB6916095CA1DF60BB79CE92CE3EA74C37C5D359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "receiver/091"
+    },
+    {
+      "field": "receiver",
+      "value": "0xfb6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "expect": "refuse",
+      "id": "receiver/092"
+    },
+    {
+      "field": "receiver",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5D359",
+      "expect": "refuse",
+      "id": "receiver/093"
+    },
+    {
+      "field": "receiver",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d358",
+      "expect": "refuse",
+      "id": "receiver/094"
+    },
+    {
+      "field": "receiver",
+      "value": "0xFb6916095CA1DF60Bb79cE92Ce3eA74C37C5D359",
+      "expect": "refuse",
+      "id": "receiver/095"
+    },
+    {
+      "field": "receiver",
+      "value": "0x1234567890123456789012345678901234567890",
+      "expect": "sign",
+      "signed": "0x1234567890123456789012345678901234567890",
+      "id": "receiver/096"
+    },
+    {
+      "field": "receiver",
+      "value": "0x0000000000000000000000000000000000000000",
+      "expect": "sign",
+      "signed": "0x0000000000000000000000000000000000000000",
+      "id": "receiver/097"
+    },
+    {
+      "field": "receiver",
+      "value": "0XFB6916095CA1DF60BB79CE92CE3EA74C37C5D359",
+      "expect": "refuse",
+      "id": "receiver/098"
+    },
+    {
+      "field": "receiver",
+      "value": "fB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "receiver/099"
+    },
+    {
+      "field": "receiver",
+      "value": "fb6916095ca1df60bb79ce92ce3ea74c37c5d359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "receiver/100"
+    },
+    {
+      "field": "receiver",
+      "value": "fb6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "expect": "refuse",
+      "id": "receiver/101"
+    },
+    {
+      "field": "receiver",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359\n",
+      "expect": "refuse",
+      "id": "receiver/102"
+    },
+    {
+      "field": "receiver",
+      "value": " 0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359 ",
+      "expect": "refuse",
+      "id": "receiver/103"
+    },
+    {
+      "field": "receiver",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d35",
+      "expect": "refuse",
+      "id": "receiver/104"
+    },
+    {
+      "field": "receiver",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d3590",
+      "expect": "refuse",
+      "id": "receiver/105"
+    },
+    {
+      "field": "receiver",
+      "value": "0x\uff11b6916095ca1df60bb79ce92ce3ea74c37c5d359",
+      "expect": "refuse",
+      "id": "receiver/106"
+    },
+    {
+      "field": "receiver",
+      "value": "",
+      "expect": "refuse",
+      "id": "receiver/107"
+    },
+    {
+      "field": "payer",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "payer/108"
+    },
+    {
+      "field": "payer",
+      "value": "0xfb6916095ca1df60bb79ce92ce3ea74c37c5d359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "payer/109"
+    },
+    {
+      "field": "payer",
+      "value": "0xFB6916095CA1DF60BB79CE92CE3EA74C37C5D359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "payer/110"
+    },
+    {
+      "field": "payer",
+      "value": "0xfb6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "expect": "refuse",
+      "id": "payer/111"
+    },
+    {
+      "field": "payer",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5D359",
+      "expect": "refuse",
+      "id": "payer/112"
+    },
+    {
+      "field": "payer",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d358",
+      "expect": "refuse",
+      "id": "payer/113"
+    },
+    {
+      "field": "payer",
+      "value": "0xFb6916095CA1DF60Bb79cE92Ce3eA74C37C5D359",
+      "expect": "refuse",
+      "id": "payer/114"
+    },
+    {
+      "field": "payer",
+      "value": "0x1234567890123456789012345678901234567890",
+      "expect": "sign",
+      "signed": "0x1234567890123456789012345678901234567890",
+      "id": "payer/115"
+    },
+    {
+      "field": "payer",
+      "value": "0x0000000000000000000000000000000000000000",
+      "expect": "sign",
+      "signed": "0x0000000000000000000000000000000000000000",
+      "id": "payer/116"
+    },
+    {
+      "field": "payer",
+      "value": "0XFB6916095CA1DF60BB79CE92CE3EA74C37C5D359",
+      "expect": "refuse",
+      "id": "payer/117"
+    },
+    {
+      "field": "payer",
+      "value": "fB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "payer/118"
+    },
+    {
+      "field": "payer",
+      "value": "fb6916095ca1df60bb79ce92ce3ea74c37c5d359",
+      "expect": "sign",
+      "signed": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "id": "payer/119"
+    },
+    {
+      "field": "payer",
+      "value": "fb6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+      "expect": "refuse",
+      "id": "payer/120"
+    },
+    {
+      "field": "payer",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359\n",
+      "expect": "refuse",
+      "id": "payer/121"
+    },
+    {
+      "field": "payer",
+      "value": " 0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359 ",
+      "expect": "refuse",
+      "id": "payer/122"
+    },
+    {
+      "field": "payer",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d35",
+      "expect": "refuse",
+      "id": "payer/123"
+    },
+    {
+      "field": "payer",
+      "value": "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d3590",
+      "expect": "refuse",
+      "id": "payer/124"
+    },
+    {
+      "field": "payer",
+      "value": "0x\uff11b6916095ca1df60bb79ce92ce3ea74c37c5d359",
+      "expect": "refuse",
+      "id": "payer/125"
+    },
+    {
+      "field": "payer",
+      "value": "",
+      "expect": "refuse",
+      "id": "payer/126"
     }
   ]
 }
