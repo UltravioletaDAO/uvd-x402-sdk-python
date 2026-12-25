@@ -1,0 +1,155 @@
+{
+  "about": "What a resource server answers to an access token of the stack's OAuth issuer. No keys here: a runner signs header + claims with an ES256 key it just made, publishes that key as `kid` in the issuer's key set, and verifies at `now`. A case changes the base: `header` / `claims` replace fields, `without` removes them (`header.x` / `claims.x`). `expect` is `ok` or the error code. Python and TypeScript run this same file.",
+  "now": 1800000000,
+  "policy": {
+    "issuer": "https://issuer.example.com",
+    "resource": "https://api.example.com/mcp",
+    "required_scopes": ["example:read"],
+    "clock_skew": 60,
+    "max_token_lifetime": 900
+  },
+  "header": {"alg": "ES256", "kid": "key-1", "typ": "at+jwt"},
+  "claims": {
+    "iss": "https://issuer.example.com",
+    "sub": "eip155:8453:0xAbCdEf0123456789aBcDeF0123456789AbCdEf01",
+    "wallet": "0xabcdef0123456789abcdef0123456789abcdef01",
+    "aud": "https://api.example.com/mcp",
+    "scope": "example:read example:write",
+    "client_id": "https://client.example.com/client.json",
+    "jti": "token-1",
+    "sid": "session-1",
+    "iat": 1799999900,
+    "exp": 1800000800
+  },
+  "cases": [
+    {"name": "as issued", "expect": "ok"},
+    {"name": "typ with the application prefix", "header": {"typ": "application/at+jwt"}, "expect": "ok"},
+    {"name": "an unknown header field is ignored", "header": {"x5t": "abc"}, "expect": "ok"},
+    {"name": "an unknown claim is ignored", "claims": {"auth_time": 1}, "expect": "ok"},
+
+    {"name": "alg none", "header": {"alg": "none"}, "expect": "alg_unsupported"},
+    {"name": "alg HS256", "header": {"alg": "HS256"}, "expect": "alg_unsupported"},
+    {"name": "alg in lower case", "header": {"alg": "es256"}, "expect": "alg_unsupported"},
+    {"name": "alg as a list", "header": {"alg": ["ES256"]}, "expect": "alg_unsupported"},
+    {"name": "no alg", "without": ["header.alg"], "expect": "alg_unsupported"},
+
+    {"name": "no kid", "without": ["header.kid"], "expect": "kid_missing"},
+    {"name": "an empty kid", "header": {"kid": ""}, "expect": "kid_missing"},
+    {"name": "a numeric kid", "header": {"kid": 1}, "expect": "kid_missing"},
+    {"name": "a kid the issuer does not publish", "header": {"kid": "key-2"}, "expect": "key_unknown"},
+
+    {"name": "typ JWT", "header": {"typ": "JWT"}, "expect": "token_type_invalid"},
+    {"name": "no typ", "without": ["header.typ"], "expect": "token_type_invalid"},
+    {"name": "typ in upper case", "header": {"typ": "AT+JWT"}, "expect": "token_type_invalid"},
+    {"name": "the wallet proof the issuer signs with the same key", "header": {"typ": "emporium-wallet-proof+jwt"}, "expect": "token_type_invalid"},
+    {"name": "crit", "header": {"crit": ["exp"]}, "expect": "token_malformed"},
+    {"name": "b64", "header": {"b64": false}, "expect": "token_malformed"},
+
+    {"name": "delegated", "claims": {"act": {"sub": "someone"}}, "expect": "delegation_unsupported"},
+    {"name": "delegated, null", "claims": {"act": null}, "expect": "delegation_unsupported"},
+
+    {"name": "another issuer", "claims": {"iss": "https://other.example.com"}, "expect": "issuer_mismatch"},
+    {"name": "the issuer as a prefix", "claims": {"iss": "https://issuer.example.com.evil.example"}, "expect": "issuer_mismatch"},
+    {"name": "the issuer with a slash", "claims": {"iss": "https://issuer.example.com/"}, "expect": "issuer_mismatch"},
+    {"name": "the issuer in upper case", "claims": {"iss": "https://ISSUER.example.com"}, "expect": "issuer_mismatch"},
+    {"name": "the issuer in a list", "claims": {"iss": ["https://issuer.example.com"]}, "expect": "issuer_mismatch"},
+    {"name": "no issuer", "without": ["claims.iss"], "expect": "issuer_mismatch"},
+
+    {"name": "the audience of another server", "claims": {"aud": "https://other.example.com/mcp"}, "expect": "audience_mismatch"},
+    {"name": "the audience as a list", "claims": {"aud": ["https://api.example.com/mcp"]}, "expect": "audience_mismatch"},
+    {"name": "the audience with a slash", "claims": {"aud": "https://api.example.com/mcp/"}, "expect": "audience_mismatch"},
+    {"name": "the audience without the path", "claims": {"aud": "https://api.example.com"}, "expect": "audience_mismatch"},
+    {"name": "the audience as a prefix", "claims": {"aud": "https://api.example.com/mcp2"}, "expect": "audience_mismatch"},
+    {"name": "no audience", "without": ["claims.aud"], "expect": "audience_mismatch"},
+
+    {"name": "expired within the margin", "claims": {"iat": 1799999041, "exp": 1799999941}, "expect": "ok"},
+    {"name": "expired at the margin", "claims": {"iat": 1799999040, "exp": 1799999940}, "expect": "token_expired"},
+    {"name": "no exp", "without": ["claims.exp"], "expect": "claim_missing"},
+    {"name": "exp as text", "claims": {"exp": "1800000800"}, "expect": "claim_missing"},
+    {"name": "exp with a fraction", "claims": {"exp": 1800000800.5}, "expect": "claim_missing"},
+    {"name": "exp true", "claims": {"exp": true}, "expect": "claim_missing"},
+
+    {"name": "issued ahead, within the margin", "claims": {"iat": 1800000060, "exp": 1800000960}, "expect": "ok"},
+    {"name": "issued ahead of the margin", "claims": {"iat": 1800000061, "exp": 1800000961}, "expect": "token_not_yet_valid"},
+    {"name": "no iat", "without": ["claims.iat"], "expect": "claim_missing"},
+    {"name": "iat as text", "claims": {"iat": "1799999900"}, "expect": "claim_missing"},
+
+    {"name": "nbf within the margin", "claims": {"nbf": 1800000060}, "expect": "ok"},
+    {"name": "nbf ahead of the margin", "claims": {"nbf": 1800000061}, "expect": "token_not_yet_valid"},
+    {"name": "nbf as text", "claims": {"nbf": "1799999900"}, "expect": "claim_missing"},
+    {"name": "nbf null", "claims": {"nbf": null}, "expect": "claim_missing"},
+
+    {"name": "one second longer than the policy", "claims": {"exp": 1800000801}, "expect": "token_lifetime_invalid"},
+    {"name": "no lifetime", "claims": {"iat": 1800000010, "exp": 1800000010}, "expect": "token_lifetime_invalid"},
+    {"name": "expires before it is issued", "claims": {"iat": 1800000020, "exp": 1800000010}, "expect": "token_lifetime_invalid"},
+
+    {"name": "a wallet of another chain", "claims": {"sub": "eip155:1:0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"}, "expect": "subject_invalid"},
+    {"name": "a bare address", "claims": {"sub": "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"}, "expect": "subject_invalid"},
+    {"name": "a short address", "claims": {"sub": "eip155:8453:0xAbCdEf0123456789aBcDeF0123456789AbCdEf0", "wallet": "0xabcdef0123456789abcdef0123456789abcdef0"}, "expect": "subject_invalid"},
+    {"name": "a subject with a line feed", "claims": {"sub": "eip155:8453:0xAbCdEf0123456789aBcDeF0123456789AbCdEf01\n"}, "expect": "subject_invalid"},
+    {"name": "no subject", "without": ["claims.sub"], "expect": "subject_invalid"},
+    {"name": "a wallet that is not the subject", "claims": {"wallet": "0x1111111111111111111111111111111111111111"}, "expect": "subject_invalid"},
+    {"name": "a wallet not in lower case", "claims": {"wallet": "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01"}, "expect": "subject_invalid"},
+    {"name": "no wallet", "without": ["claims.wallet"], "expect": "subject_invalid"},
+
+    {"name": "no client", "without": ["claims.client_id"], "expect": "client_invalid"},
+    {"name": "an empty client", "claims": {"client_id": ""}, "expect": "client_invalid"},
+    {"name": "a client with a space", "claims": {"client_id": "a b"}, "expect": "client_invalid"},
+    {"name": "a client with a line feed", "claims": {"client_id": "client\n"}, "expect": "client_invalid"},
+
+    {"name": "no jti", "without": ["claims.jti"], "expect": "claim_missing"},
+    {"name": "an empty jti", "claims": {"jti": ""}, "expect": "claim_missing"},
+    {"name": "a jti with a space", "claims": {"jti": "a b"}, "expect": "claim_missing"},
+    {"name": "no sid", "without": ["claims.sid"], "expect": "claim_missing"},
+    {"name": "a numeric sid", "claims": {"sid": 1}, "expect": "claim_missing"},
+
+    {"name": "no scope", "without": ["claims.scope"], "expect": "claim_missing"},
+    {"name": "scope as a list", "claims": {"scope": ["example:read"]}, "expect": "claim_missing"},
+    {"name": "an empty scope", "claims": {"scope": ""}, "expect": "scope_insufficient"},
+    {"name": "another scope", "claims": {"scope": "example:write"}, "expect": "scope_insufficient"},
+    {"name": "the scope as a prefix", "claims": {"scope": "example:reads"}, "expect": "scope_insufficient"},
+    {"name": "the scope in upper case", "claims": {"scope": "EXAMPLE:READ"}, "expect": "scope_insufficient"},
+    {"name": "scopes separated by a tab", "claims": {"scope": "example:read\texample:write"}, "expect": "scope_insufficient"}
+  ],
+  "payment_scopes": {
+    "refused": ["agent:approve", "Agent:Approve", "approve_max_usd", "APPROVE_DAILY", "meshrelay:spend", "any:Spend"],
+    "allowed": ["example:read", "agent:read", "approved", "spend", "spend:read", "disapprove_x"]
+  },
+  "challenges": [
+    {
+      "code": "credential_missing",
+      "status": 401,
+      "headers": {
+        "Cache-Control": "no-store",
+        "WWW-Authenticate": "Bearer resource_metadata=\"https://api.example.com/.well-known/oauth-protected-resource/mcp\", scope=\"example:read\""
+      }
+    },
+    {
+      "code": "token_expired",
+      "status": 401,
+      "headers": {
+        "Cache-Control": "no-store",
+        "WWW-Authenticate": "Bearer error=\"invalid_token\", error_description=\"The token has expired\", resource_metadata=\"https://api.example.com/.well-known/oauth-protected-resource/mcp\", scope=\"example:read\""
+      }
+    },
+    {
+      "code": "scope_insufficient",
+      "status": 403,
+      "headers": {
+        "Cache-Control": "no-store",
+        "WWW-Authenticate": "Bearer error=\"insufficient_scope\", error_description=\"The token lacks a required scope\", resource_metadata=\"https://api.example.com/.well-known/oauth-protected-resource/mcp\", scope=\"example:read\""
+      }
+    },
+    {
+      "code": "jwks_unavailable",
+      "status": 503,
+      "headers": {"Cache-Control": "no-store", "Retry-After": "5"}
+    }
+  ],
+  "metadata_urls": [
+    ["https://api.example.com", "https://api.example.com/.well-known/oauth-protected-resource"],
+    ["https://api.example.com/", "https://api.example.com/.well-known/oauth-protected-resource"],
+    ["https://api.example.com/mcp", "https://api.example.com/.well-known/oauth-protected-resource/mcp"],
+    ["https://api.example.com:8443/a/b", "https://api.example.com:8443/.well-known/oauth-protected-resource/a/b"]
+  ]
+}
