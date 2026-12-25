@@ -506,7 +506,13 @@ def test_the_case_table_shared_with_the_typescript_twin(case):
     with mock.patch.object(time, "time", return_value=CASES["now"]):
         try:
             header = es.build_escrow_pre_auth(
-                payment_config, CASES["base_network"], PAYER, WORKER, "0.25", deadline, wallet
+                payment_config,
+                CASES["base_network"],
+                case["value"] if case["field"] == "payer" else PAYER,
+                case["value"] if case["field"] == "receiver" else WORKER,
+                "0.25",
+                deadline,
+                wallet,
             )
         except ValueError:
             assert case["expect"] == "refuse", case
@@ -520,6 +526,8 @@ def test_the_case_table_shared_with_the_typescript_twin(case):
             "min_fee_bps": payment_info["minFeeBps"],
             "max_fee_bps": payment_info["maxFeeBps"],
             "window.pre": payment_info["preApprovalExpiry"] - CASES["now"],
+            "receiver": payment_info["receiver"],
+            "payer": wallet.signed[0]["message"]["from"],
         }[case["field"]]
         assert signed == case["signed"]
 

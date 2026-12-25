@@ -75,6 +75,7 @@ from eth_account.messages import encode_typed_data
 from web3 import Web3
 
 from uvd_x402_sdk.escrow_contracts import ESCROW_CONTRACTS, ESCROW_OPERATORS
+from uvd_x402_sdk.evm_address import normalize_evm_address
 from uvd_x402_sdk.networks import get_network_by_chain_id
 from uvd_x402_sdk.stack_key import (
     refuse_redirect,
@@ -721,7 +722,8 @@ class AdvancedEscrowClient:
         self.generation = get_escrow_generation(chain_id)
         self._is_create3 = self.generation == "v2"
         self.operator_contract = self.w3.eth.contract(
-            address=Web3.to_checksum_address(self.contracts["operator"]),
+            # Web3's call only gives the string web3's own address type.
+            address=Web3.to_checksum_address(normalize_evm_address(self.contracts["operator"])),
             abi=get_operator_abi(chain_id),
         )
 
@@ -732,17 +734,17 @@ class AdvancedEscrowClient:
         salt = int(canonical_salt(payment_info.salt), 16)
 
         pi_tuple = (
-            Web3.to_checksum_address(payment_info.operator),
+            normalize_evm_address(payment_info.operator),
             ZERO_ADDRESS,  # payer = 0 for payer-agnostic hash
-            Web3.to_checksum_address(payment_info.receiver),
-            Web3.to_checksum_address(payment_info.token),
+            normalize_evm_address(payment_info.receiver, "PaymentInfo.receiver"),
+            normalize_evm_address(payment_info.token),
             payment_info.max_amount,
             payment_info.pre_approval_expiry,
             payment_info.authorization_expiry,
             payment_info.refund_expiry,
             payment_info.min_fee_bps,
             payment_info.max_fee_bps,
-            Web3.to_checksum_address(payment_info.fee_receiver),
+            normalize_evm_address(payment_info.fee_receiver),
             salt,
         )
 
@@ -757,7 +759,7 @@ class AdvancedEscrowClient:
 
         final_encoded = encode(
             ["uint256", "address", "bytes32"],
-            [self.chain_id, Web3.to_checksum_address(self.contracts["escrow"]), pi_hash],
+            [self.chain_id, normalize_evm_address(self.contracts["escrow"]), pi_hash],
         )
         raw = Web3.keccak(final_encoded)
         return "0x" + raw.hex().removeprefix("0x")
@@ -779,7 +781,7 @@ class AdvancedEscrowClient:
             "name": domain_name,
             "version": domain_version,
             "chainId": self.chain_id,
-            "verifyingContract": Web3.to_checksum_address(self.contracts["usdc"]),
+            "verifyingContract": normalize_evm_address(self.contracts["usdc"]),
         }
         types = {
             "ReceiveWithAuthorization": [
@@ -798,8 +800,8 @@ class AdvancedEscrowClient:
             nonce_raw = bytes.fromhex(nonce_raw.removeprefix("0x"))
 
         message = {
-            "from": Web3.to_checksum_address(auth["from"]),
-            "to": Web3.to_checksum_address(auth["to"]),
+            "from": normalize_evm_address(auth["from"]),
+            "to": normalize_evm_address(auth["to"]),
             "value": int(auth["value"]),
             "validAfter": int(auth["validAfter"]),
             "validBefore": int(auth["validBefore"]),
@@ -829,17 +831,17 @@ class AdvancedEscrowClient:
         """Build the on-chain PaymentInfo tuple."""
         salt_int = int(canonical_salt(pi.salt), 16)
         return (
-            Web3.to_checksum_address(pi.operator),
-            Web3.to_checksum_address(self.payer),
-            Web3.to_checksum_address(pi.receiver),
-            Web3.to_checksum_address(pi.token),
+            normalize_evm_address(pi.operator),
+            normalize_evm_address(self.payer),
+            normalize_evm_address(pi.receiver, "PaymentInfo.receiver"),
+            normalize_evm_address(pi.token),
             pi.max_amount,
             pi.pre_approval_expiry,
             pi.authorization_expiry,
             pi.refund_expiry,
             pi.min_fee_bps,
             pi.max_fee_bps,
-            Web3.to_checksum_address(pi.fee_receiver),
+            normalize_evm_address(pi.fee_receiver),
             salt_int,
         )
 
@@ -1442,7 +1444,7 @@ class AdvancedEscrowClient:
         return self._send_tx(
             self.operator_contract.functions.charge(
                 pt, amt,
-                Web3.to_checksum_address(self.contracts["token_collector"]),
+                normalize_evm_address(self.contracts["token_collector"]),
                 collector_data,
             )
         )
@@ -1484,14 +1486,14 @@ class AdvancedEscrowClient:
             return self._send_tx(
                 self.operator_contract.functions.refund(
                     pt, amt,
-                    Web3.to_checksum_address(token_collector),
+                    normalize_evm_address(token_collector),
                     collector_data,
                 )
             )
         return self._send_tx(
             self.operator_contract.functions.refundPostEscrow(
                 pt, amt,
-                Web3.to_checksum_address(token_collector),
+                normalize_evm_address(token_collector),
                 collector_data,
             )
         )

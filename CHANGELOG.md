@@ -2,7 +2,7 @@
 
 ## [Unreleased]
 
-## [0.117.0] - 2026-12-25
+## [0.118.0] - 2026-12-25
 
 - **Added: `BearerVerifier` (`uvd_x402_sdk.bearer`, also top level), which verifies the access tokens of the stack's OAuth issuer at the server that receives them.** `BearerVerifier(issuers=..., resource=..., required_scopes=...)`; `verify(authorization)` and `verify_async(authorization)` take the `Authorization` value (or the list of its values) and return a `BearerPrincipal` (`wallet`, `subject`, `issuer`, `audience`, `scopes`, `client_id`, `token_id`, `session_id`, `issued_at`, `expires_at`, `via="bearer"`) or raise `BearerError` with a stable `code` and its `status`. ES256 only; `typ` `at+jwt`; an exact `aud`; `exp`, `nbf` and `iat` with a margin of at most 60 seconds; at most 900 seconds of life; no delegated (`act`) token. New extra: `bearer` (`cryptography>=42.0.0`), included in `all`. The module imports without it and `BearerVerifier` raises `ImportError` when built.
 - **401 is not 503.** 401 / 403: the token was read and refused. 503 (`jwks_unavailable`): the issuer's keys could not be read. `response_headers(error)` gives `WWW-Authenticate` with `resource_metadata` to the first two and `Retry-After`, without a challenge, to the third.
@@ -12,6 +12,17 @@
 - `verify_receipt` selects its key through the new `receipts.unique_jwk`, which the bearer verifier shares. Its answers do not change.
 - Not in this release: the TypeScript twin, and the consumers (Execution Market, describe.net). The issuer has to list a server before it issues tokens for it.
 - Tests (offline, keys made in the test): `tests/test_bearer.py`; `tests/fixtures/bearer-cases.json` holds the decisions, challenges and metadata URLs without any key, for the TypeScript twin to run too; one mutant per guard.
+
+## [0.117.0] - 2026-12-24
+
+- **Changed: the recipient of an EVM payment is signed and sent in its EIP-55 checksum form, and one with a wrong checksum is refused before anything is signed**, as the TypeScript SDK does (`ethers.getAddress`). One function reads it, `uvd_x402_sdk.evm_address.normalize_evm_address`:
+  - `X402Client.create_authorization` (x402 v1 and v2, every EVM network), `X402Client.fetch` through it, and `sign_eip3009` of `EnvKeyAdapter` and `OWSWalletAdapter` sent `to` as it arrived. The signature does not change with the case of an address; the header did, so the same payment had another header in each SDK.
+  - `build_escrow_pre_auth`, `compute_escrow_nonce`, `build_lifecycle_auth` / `build_lifecycle_typed_data`, `lifecycle_auth_from_signature` and `AdvancedEscrowClient` used `eth_utils.to_checksum_address`, which replaces a wrong checksum: a mistyped recipient was signed. Every address they sign is now read the same way, the ones of the payment config included.
+  - All lowercase and all uppercase are accepted and normalised; a missing `0x` too. Refused with `ValueError`: mixed case with a wrong checksum, `0X`, whitespace around the address, another length, 20 raw bytes.
+  - **Migration:** if your code changes the case of part of an address, or stores one with a wrong checksum, that payment now raises. Check the address against its source; `address.lower()` is accepted, but it also drops the only check there was.
+- **Changed: the `X-PAYMENT` JSON of `create_authorization` is compact** (no space after `,` and `:`), as `JSON.stringify` writes it. With the recipient above, the v1 header of a USDC payment is the TypeScript SDK's byte for byte for the same key, nonce, clock and window; in v2, the `payload` block is.
+- **Added: `tests/fixtures/exact-payment.json`**, recorded from the TypeScript SDK 2.118.3 by `scripts/exact_payment_vectors.mjs` (`--check` exits 1 on drift): the headers of one payment on the 19 EVM networks, and the verdict of each SDK path on 20 spellings of a recipient. `tests/fixtures/escrow-preauth-input-cases.json` gains the spellings of `receiver` and `payer`, with the verdicts of `buildEscrowPreAuth`.
+- **Not changed:** the default window (`valid_duration` = 3600 s; 300 s in TypeScript); Solana, NEAR, Stellar, Sui, Algorand, XRPL and Hedera; `payTo` in a seller's requirements; the `accepted` a v2 payment echoes; `batch_settlement` and `reputation`, which read an address in any case in both SDKs.
 
 ## [0.116.1] - 2026-12-24
 
