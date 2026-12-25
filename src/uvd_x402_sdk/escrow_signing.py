@@ -130,6 +130,7 @@ if TYPE_CHECKING:
 
 from . import erc7702 as _erc7702
 from .escrow_contracts import ESCROW_CONTRACTS, ESCROW_MAX_FEE_BPS, ESCROW_OPERATORS
+from .evm_address import normalize_evm_address
 from .networks.base import get_network, to_base_units
 
 __all__ = [
@@ -403,7 +404,7 @@ def _check_registered_addresses(
     contracts = ESCROW_CONTRACTS.get(chain_id)
     if contracts is not None:
         for key in _REGISTERED_ADDRESS_KEYS:
-            asserted = to_checksum_address(net[key])
+            asserted = to_checksum_address(net[key], f"the payment config's {key}")
             expected = to_checksum_address(contracts[key])
             if asserted != expected:
                 raise ValueError(
@@ -413,7 +414,8 @@ def _check_registered_addresses(
                 )
     operator = ESCROW_OPERATORS.get(chain_id)
     if operator is not None and (
-        to_checksum_address(net["operator"]) != to_checksum_address(operator)
+        to_checksum_address(net["operator"], "the payment config's operator")
+        != to_checksum_address(operator)
     ):
         raise ValueError(
             f"Escrow operator mismatch for '{network}' (chain {chain_id}): the "
@@ -506,13 +508,15 @@ def _tier_windows(tier: str, timings: Any) -> dict[str, int]:
 def _require_eth_libs() -> tuple[Any, Any, Any]:
     try:
         from eth_abi import encode
-        from eth_utils import keccak, to_checksum_address
+        from eth_utils import keccak
     except ImportError as exc:  # pragma: no cover
         raise ImportError(
             "eth-abi / eth-utils are required for escrow signing. "
             "Install them with: pip install uvd-x402-sdk[wallet]"
         ) from exc
-    return encode, keccak, to_checksum_address
+    # Not eth_utils' to_checksum_address, which replaces a wrong checksum: a
+    # mistyped address is refused here, as ethers.getAddress refuses it in the twin.
+    return encode, keccak, normalize_evm_address
 
 
 #: The hex digits of a salt string after its ``0x``: 1 to 64, ASCII only.
@@ -651,7 +655,7 @@ def compute_escrow_nonce(
     pi_tuple = (
         to_checksum_address(payment_info["operator"]),
         ZERO_ADDRESS,  # payer = 0 for the payer-agnostic hash
-        to_checksum_address(payment_info["receiver"]),
+        to_checksum_address(payment_info["receiver"], "paymentInfo.receiver"),
         to_checksum_address(payment_info["token"]),
         int(payment_info["maxAmount"]),  # uint120
         int(payment_info["preApprovalExpiry"]),  # uint48
@@ -899,7 +903,7 @@ def build_escrow_pre_auth(
 
     payment_info: dict[str, Any] = {
         "operator": to_checksum_address(net["operator"]),
-        "receiver": to_checksum_address(receiver),
+        "receiver": to_checksum_address(receiver, "receiver"),
         "token": to_checksum_address(net["usdc"]),
         "maxAmount": str(atomic),
         "preApprovalExpiry": now + timings["pre"],
@@ -931,7 +935,7 @@ def build_escrow_pre_auth(
         # para firmar. El gemelo lo emite (`escrow-preauth.ts:454`).
         "primaryType": "ReceiveWithAuthorization",
         "message": {
-            "from": to_checksum_address(payer),
+            "from": to_checksum_address(payer, "payer"),
             "to": to_checksum_address(net["token_collector"]),
             "value": atomic,
             "validAfter": 0,
@@ -1248,8 +1252,10 @@ def build_lifecycle_typed_data(
             "nonce": "0x" + _nonce_to_bytes32(nonce).hex(),
             "paymentInfo": {
                 "operator": to_checksum_address(payment_info["operator"]),
-                "payer": to_checksum_address(payer),
-                "receiver": to_checksum_address(payment_info["receiver"]),
+                "payer": to_checksum_address(payer, "payer"),
+                "receiver": to_checksum_address(
+                    payment_info["receiver"], "paymentInfo.receiver"
+                ),
                 "token": to_checksum_address(payment_info["token"]),
                 "maxAmount": _uint_a_str(
                     payment_info["maxAmount"], "paymentInfo.maxAmount"
@@ -1469,7 +1475,7 @@ def lifecycle_auth_from_signature(
         raise ValueError(f"al typed data le faltan campos de la orden: {faltan}")
 
     firma = _sig_to_hex(signature)
-    declarado = to_checksum_address(signer)
+    declarado = to_checksum_address(signer, "signer")
 
     signable = encode_typed_data(
         domain_data=typed_data["domain"],

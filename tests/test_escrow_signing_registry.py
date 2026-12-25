@@ -129,9 +129,11 @@ def build(
 
 
 def changed(address: str) -> str:
-    """The same address with its last hex digit moved by one."""
+    """The same address with its last hex digit moved by one, in lowercase: in
+    mixed case its checksum would be wrong, and that is refused before the
+    tables are read (``tests/test_recipient_checksum.py``)."""
     last = format((int(address[-1], 16) + 1) % 16, "x")
-    return address[:-1] + last
+    return (address[:-1] + last).lower()
 
 
 def refused(
@@ -552,7 +554,7 @@ def test_a_bool_chain_id_is_refused():
 def test_an_address_that_is_not_one_is_refused_before_signing():
     block = table_block(8453)
     block["token_collector"] = " " + block["token_collector"]
-    refused("base", block, "hex string")
+    refused("base", block, "token_collector .* is not an EVM address")
 
 
 def test_execution_markets_base_config_signs_as_before():

@@ -31,6 +31,7 @@ from uvd_x402_sdk.envelope import (
     build_verify_request_for_version,
     resolve_envelope_version,
 )
+from uvd_x402_sdk.evm_address import normalize_evm_address
 from uvd_x402_sdk.exceptions import (
     ADMITTED_AUTHORIZATION_CODES,
     AUTHORIZATION_ALREADY_SETTLED,
@@ -3541,7 +3542,10 @@ class X402Client:
         payload ready to be sent as the X-PAYMENT header.
 
         Args:
-            pay_to: Recipient address
+            pay_to: Recipient address (``0x`` + 40 hex digits). Signed and sent
+                in its EIP-55 checksum form, as the TypeScript SDK does; a
+                mixed-case one whose checksum is wrong is refused
+                (:func:`~uvd_x402_sdk.evm_address.normalize_evm_address`).
             amount_usd: Whole units of the selected token (legacy parameter
                 name): euros for EURC, dollars for USDC. No FX conversion.
             chain_name: Network name (uses connected chain if not specified)
@@ -3567,7 +3571,8 @@ class X402Client:
             ImportError: If eth-account is not installed
             UnsupportedNetworkError: If chain is invalid
             ValueError: If the amount has a real digit below one base unit
-                (``0.0000015`` at 6 decimals), is negative or is not finite,
+                (``0.0000015`` at 6 decimals), is negative or is not finite, or
+                ``pay_to`` is not an EVM address or has a wrong checksum,
                 before anything is signed
 
         Example:
@@ -3656,6 +3661,11 @@ class X402Client:
             raise
         if token_type == "eurc" and amount_base <= 0:
             raise ValueError(eurc_error)
+
+        # The recipient as the TypeScript SDK signs and sends it: its EIP-55
+        # form, or ValueError when its checksum is wrong. The digest is the
+        # same in any case; the header is not. `accepted` stays verbatim.
+        pay_to = normalize_evm_address(pay_to, "pay_to")
 
         # Build EIP-3009 TransferWithAuthorization
         now = int(time.time())
@@ -3774,8 +3784,10 @@ class X402Client:
                 },
             }
 
-        # Encode to base64
-        json_bytes = json.dumps(payload).encode("utf-8")
+        # Encode to base64. Compact, as JSON.stringify writes it: the TypeScript
+        # SDK's header for the same USDC payment is this one, byte for byte
+        # (tests/fixtures/exact-payment.json).
+        json_bytes = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         return base64.b64encode(json_bytes).decode("utf-8")
 
     # =========================================================================
@@ -3933,8 +3945,9 @@ class X402Client:
             ValueError: Signing the chosen offer would not sign its own token
                 or atomic amount (its ``asset`` is not ``token_type``'s token,
                 ``token_decimals`` differs from the signing token's decimals,
-                or the amount has more digits than a price carries exactly).
-                Raised after the ceiling and the policy, whose own refusals
+                or the amount has more digits than a price carries exactly),
+                or the offer's ``payTo`` is not an EVM address or has a wrong
+                checksum. Raised after the ceiling and the policy, whose own refusals
                 come first, and before anything is signed.
             PaymentExceedsMaxError: The price exceeds ``max_amount``.
             PolicyRefusedError: The purchase policy will not pay for this offer.

@@ -40,6 +40,7 @@ try:
 except ImportError:
     from typing_extensions import Protocol, TypedDict, runtime_checkable
 
+from uvd_x402_sdk.evm_address import normalize_evm_address
 
 # =============================================================================
 # Type Definitions
@@ -50,7 +51,8 @@ class EIP3009Params(TypedDict, total=False):
     """Parameters for signing an EIP-3009 ReceiveWithAuthorization."""
 
     to: str
-    """Recipient address (required)."""
+    """Recipient address (required). Signed and returned in its EIP-55 form;
+    ValueError when its checksum is wrong."""
 
     amount_usdc: float
     """Amount in USD (e.g., 0.10 for $0.10). Required."""
@@ -371,8 +373,9 @@ class EnvKeyAdapter:
 
         Raises:
             ValueError: If required params are missing or network is invalid,
-                or if ``amount_usdc`` has a real digit below one base unit
-                (float noise is rounded, as the settle rounds it).
+                if ``amount_usdc`` has a real digit below one base unit
+                (float noise is rounded, as the settle rounds it), or if
+                ``to`` is not an EVM address or has a wrong checksum.
         """
         from uvd_x402_sdk.networks.base import (
             get_network,
@@ -418,6 +421,7 @@ class EnvKeyAdapter:
         amount_base = to_base_units(
             amount_usdc, token_config.decimals, unit=f"{token_type.upper()} on {normalized}"
         )
+        to = normalize_evm_address(to, "'to'")
 
         # Time parameters
         now = int(time.time())
@@ -933,6 +937,7 @@ class OWSWalletAdapter:
         amount_base = to_base_units(
             amount_usdc, token_config.decimals, unit=f"{token_type.upper()} on {normalized}"
         )
+        to = normalize_evm_address(to, "'to'")
 
         now = int(time.time())
         valid_after = params.get("valid_after", 0)
