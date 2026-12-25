@@ -179,6 +179,7 @@ of the query, is signed exactly when none of the four clients rewrites it
 - **Facilitator Info**: Query version, supported networks, blacklist, and health
 - **WalletAdapter**: Abstract protocol for wallet signing (EnvKeyAdapter, OWSWalletAdapter)
 - **ERC-8128 Signed HTTP Requests**: RFC 9421 request signing with any WalletAdapter — authenticate against wallet-signed APIs like Execution Market
+- **Sign-in with the stack's OAuth issuer**: `BearerVerifier` — which wallet an access token names, or the 401 / 403 / 503 to answer; RFC 9728 metadata included. A session never authorizes a payment
 - **Escrow Pre-Auth Builder**: `build_escrow_pre_auth()` / `compute_escrow_nonce()` — sign the ADR-002 sign-on-assignment escrow lock (`X-Payment-Auth` header) with any WalletAdapter, no web3 required
 - **Signed escrow lifecycle orders**: `build_lifecycle_auth()` — sign the EIP-712 order that entitles a `release` / `refundInEscrow`, and pass a `lifecycle_signer` to `release_via_facilitator()` / `refund_via_facilitator()`, or a `lifecycle_auth` when someone else already signed it
 - **Purchase policy**: `PurchasePolicy` — what the buyer may sign, evaluated against the offer in hand BEFORE signing, with six refusal codes in a fixed order and the seller's own `validUntil`; same contract as the facilitator's `x402-reqwest` 2.25.0
@@ -398,6 +399,7 @@ pip install uvd-x402-sdk[fastapi]    # FastAPI/Starlette integration + ERC-8128 
 pip install uvd-x402-sdk[django]     # Django integration
 pip install uvd-x402-sdk[aws]        # AWS Lambda helpers
 pip install uvd-x402-sdk[algorand]   # Algorand atomic group helpers
+pip install uvd-x402-sdk[bearer]     # BearerVerifier: access tokens of the OAuth issuer
 
 # All integrations
 pip install uvd-x402-sdk[all]
@@ -2780,6 +2782,66 @@ lowercase (`erc8128:{chain_id}:{address}`), signature params in the order
 `created;expires;nonce;keyid;alg`. Covered components: `@method`,
 `@authority`, `@path`, plus `@query` when the URL has a query string and
 `content-digest` (SHA-256, RFC 9530) when the request has a body.
+
+---
+
+## Sign-in with the stack's OAuth issuer (`BearerVerifier`, 0.118.0)
+
+[Emporium](https://emporium.ultravioletadao.xyz) is the OAuth 2.1 issuer of the
+stack: a person signs in there with their wallet and their client gets an access
+token for one server. `uvd_x402_sdk.bearer` is the other half, for the server
+that receives it: which wallet signed in, or what to answer. Needs the `bearer`
+extra (`cryptography`).
+
+```python
+from uvd_x402_sdk import BearerError, BearerVerifier
+
+# One per process: it holds the issuer's keys.
+verifier = BearerVerifier(
+    issuers="https://emporium.ultravioletadao.xyz",  # a closed list; an `iss` is never fetched
+    resource="https://api.example.com/mcp",          # `aud` must be exactly this string
+    required_scopes="example:read",
+)
+
+try:
+    who = verifier.verify(request.headers.get("Authorization"))   # or: await verifier.verify_async(...)
+except BearerError as error:
+    return error.status, verifier.response_headers(error), error.body()
+who.wallet, who.scopes, who.client_id, who.expires_at
+```
+
+[`examples/fastapi_bearer_example.py`](examples/fastapi_bearer_example.py) is the
+whole server with FastAPI, metadata included.
+
+**A session token is not a payment.** It says which wallet signed in. It does not
+authorize a signature, a charge or an escrow release: a route that charges keeps
+its x402 payment, with or without a session. A payment scope (`agent:approve`,
+`approve_*`, `*:spend`) cannot be required and never reaches `who.scopes`.
+
+| Status | When | The answer carries |
+|---|---|---|
+| 401 | no token, or one that was read and refused | `WWW-Authenticate: Bearer` with `resource_metadata` |
+| 403 `scope_insufficient` | a good token without a required scope | the same, `error="insufficient_scope"` |
+| 503 `jwks_unavailable` | the issuer's keys could not be read: nothing is known about the token | `Retry-After`, no challenge (a client discards a session it is told is invalid) |
+
+`error.code` is stable; `BEARER_ERRORS` lists every one. A server that accepts
+another kind of bearer too (its own sessions) asks that verifier after a 401,
+never after a 503.
+
+What is checked: ES256 only (`none`, `HS*` and the rest are refused before any
+key is read), `typ` `at+jwt`, no delegation (`act`), `iss` in the list, the
+signature, `aud`, `exp` / `nbf` / `iat` with a margin of at most 60 seconds
+(`clock_skew`), a lifetime of at most 900 seconds, `sub` as a wallet on
+`eip155:8453` that matches `wallet`, `client_id`, `jti` and `sid`.
+
+The key set is read only from the issuer's own origin, over https, without
+following redirects, up to 64 KiB and 5 seconds. It is cached for 300 seconds and
+never used past that. An unknown key id forces one early read, at most once every
+30 seconds, so an issuer publishes a new key 300 seconds before signing with it.
+
+`protected_resource_metadata(resource, authorization_servers=..., scopes_supported=...)`
+builds the RFC 9728 document and `protected_resource_metadata_url(resource)` says
+where to serve it.
 
 ---
 

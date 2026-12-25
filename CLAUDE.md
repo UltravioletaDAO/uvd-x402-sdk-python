@@ -23,6 +23,7 @@ src/uvd_x402_sdk/
 ├── erc8004.py               # ERC-8004 Trustless Agents (EVM + Solana)
 ├── solana_signing.py        # Solana rater-authored feedback: sign the prepared tx (ed25519)
 ├── erc8128.py               # ERC-8128 Signed HTTP Requests (RFC 9421) — sign_request() + fetch_nonce()
+├── bearer.py                # BearerVerifier - access tokens of the OAuth issuer (Emporium) at a resource server; RFC 9728 metadata
 ├── policy.py                # PurchasePolicy - what this buyer may sign, decided BEFORE signing
 ├── batch_settlement.py      # x402 batch-settlement BUYER side (EVM): BatchSettlementClient signs deposit + cumulative vouchers via a WalletAdapter
 ├── bounded_json.py          # loads_bounded() - size and nesting ceiling BEFORE json.loads of a third party's JSON
@@ -305,6 +306,15 @@ payment_requirements = {
 - `fetch_nonce(api_base)` - async, gets the single-use server nonce (5-min TTL, one per signed request including retries)
 - **Wire format is PINNED** — byte-equality enforced in `tests/test_erc8128.py` against `tests/fixtures/erc8128.json` (byte-identical copy of Execution Market's `shared/test-vectors/erc8128.json` F3-1 golden vectors; re-copy from there, never edit here): `alg="eip191"` emitted, keyid ALWAYS lowercase, params order `created;expires;nonce;keyid;alg`
 - Importable on a base install (httpx + stdlib; no eth-account until an adapter is instantiated)
+
+### OAuth access tokens at a resource server (bearer.py, v0.118.0)
+- `BearerVerifier` verifies what Emporium's issuer signs (emporium `rust/src/modulos/enrutador/emisor/token.rs`, contract in its `docs/handoffs/C0-EMP-OAUTH-UNICO.md`). One implementation for EM and describe.net; the TS twin runs `tests/fixtures/bearer-cases.json` (no keys in it: the runner makes one). A new decision is a row there first
+- **A session is not a payment**: nothing here may authorize a signature or a charge. `is_payment_scope` = the issuer's `mueve_plata`; such a scope is a `ValueError` in the policy and is dropped from the principal
+- **401 vs 503**: 503 only when the key set could not be read, without a challenge. An unknown `kid` whose early read failed is 503 (MeshRelay's `api/src/lib/oauth-token.ts` answers 401 there); with a set read less than 30 s ago it is 401
+- `exp` has a margin (60 s at most), unlike Emporium's own verifier and MeshRelay's, which have none. High-s signatures are accepted on purpose (the issuer emits low-s; nothing is keyed by the token's bytes)
+- Keys: `_IssuerKeys` runs each download in one thread (`_Download`), shared by sync and async callers, so a caller waits `JWKS_TIMEOUT_SECONDS` at most even with DNS stuck; a download past its deadline counts as failed. One wall `clock` for the TTL too (a frozen Lambda), and a clock set back empties the cache. `receipts.unique_jwk` picks the key (two keys under one `kid` = none)
+- The `iss` of a token only chooses an entry of the closed list, never a URL. `jwks_uri` has to be on the issuer's origin; URLs are read by ONE regex (`_HTTPS_URL`), not by two parsers
+- `MUTANTS` in `tests/test_bearer.py`: one per guard, each naming the test that has to fail (run first against the unmutated source). A new guard needs its row
 
 ### Interop contract (interop/ + uvd_x402_sdk.interop)
 - `interop/` at the repo root IS the contract of the stack (Markdown + JSON Schema + `fixtures/` + `vectors/`), language-independent: the TS SDK and a Rust crate vendor it from a commit of `main`. `uvd_x402_sdk.interop.conformance` is only its reference implementation

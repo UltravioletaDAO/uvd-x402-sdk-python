@@ -77,6 +77,15 @@ from uvd_x402_sdk.receipts import (
     parse_receipt, validate_purchase_context,
 )
 
+from uvd_x402_sdk.bearer import (
+    BearerError,
+    BearerIssuer,
+    BearerPrincipal,
+    BearerVerifier,
+    protected_resource_metadata,
+    protected_resource_metadata_url,
+)
+
 from uvd_x402_sdk.client import (
     IDEMPOTENCY_KEY_HEADER,
     IDEMPOTENT_REPLAYED_HEADER,
@@ -536,6 +545,13 @@ __all__ = [
     "DelegationResolver",
     # Version
     "__version__",
+    # Sign-in: the access tokens of the OAuth issuer, at the server that receives them
+    "BearerVerifier",
+    "BearerIssuer",
+    "BearerPrincipal",
+    "BearerError",
+    "protected_resource_metadata",
+    "protected_resource_metadata_url",
     # Main client
     "X402Client",
     "is_transient_error",

@@ -100,6 +100,19 @@ def _unb64url(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
+def unique_jwk(
+    jwks: Mapping[str, Any], kid: Any, *, kty: str, crv: str
+) -> Optional[Mapping[str, Any]]:
+    """The one key of ``jwks`` with this id, type and curve, or ``None``.
+
+    Two keys under one id answer ``None`` too: which of them signed is not
+    something a verifier may guess.
+    """
+    keys = [key for key in jwks.get("keys", []) if key.get("kid") == kid
+            and key.get("kty") == kty and key.get("crv") == crv]
+    return keys[0] if len(keys) == 1 else None
+
+
 def verify_receipt(receipt: FacilitatorReceipt, jwks: Mapping[str, Any], *, issuer: str = ISSUER) -> bool:
     """Verify against keys obtained from a trusted issuer (never from the receipt).
 
@@ -116,15 +129,14 @@ def verify_receipt(receipt: FacilitatorReceipt, jwks: Mapping[str, Any], *, issu
         header = loads_bounded(_unb64url(protected))
         if header.get("alg") != "EdDSA" or header.get("typ") != "uvd-facilitator-receipt+jws":
             return False
-        keys = [key for key in jwks.get("keys", []) if key.get("kid") == header.get("kid")
-                and key.get("kty") == "OKP" and key.get("crv") == "Ed25519"]
-        if len(keys) != 1:
+        jwk = unique_jwk(jwks, header.get("kid"), kty="OKP", crv="Ed25519")
+        if jwk is None:
             return False
         unsigned = receipt.model_dump()
         unsigned["proof"] = None
         if _unb64url(payload) != canonical(unsigned).encode():
             return False
-        key = Ed25519PublicKey.from_public_bytes(_unb64url(keys[0]["x"]))
+        key = Ed25519PublicKey.from_public_bytes(_unb64url(jwk["x"]))
         key.verify(_unb64url(signature), (protected + "." + payload).encode())
         return True
     except (ValueError, KeyError, TypeError, AttributeError, InvalidSignature):

@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.118.0] - 2026-12-25
+
+- **Added: `BearerVerifier` (`uvd_x402_sdk.bearer`, also top level), which verifies the access tokens of the stack's OAuth issuer at the server that receives them.** `BearerVerifier(issuers=..., resource=..., required_scopes=...)`; `verify(authorization)` and `verify_async(authorization)` take the `Authorization` value (or the list of its values) and return a `BearerPrincipal` (`wallet`, `subject`, `issuer`, `audience`, `scopes`, `client_id`, `token_id`, `session_id`, `issued_at`, `expires_at`, `via="bearer"`) or raise `BearerError` with a stable `code` and its `status`. ES256 only; `typ` `at+jwt`; an exact `aud`; `exp`, `nbf` and `iat` with a margin of at most 60 seconds; at most 900 seconds of life; no delegated (`act`) token. New extra: `bearer` (`cryptography>=42.0.0`), included in `all`. The module imports without it and `BearerVerifier` raises `ImportError` when built.
+- **401 is not 503.** 401 / 403: the token was read and refused. 503 (`jwks_unavailable`): the issuer's keys could not be read. `response_headers(error)` gives `WWW-Authenticate` with `resource_metadata` to the first two and `Retry-After`, without a challenge, to the third.
+- The issuer's key set is read only from its own origin, over https, without following redirects, up to 64 KiB and 5 seconds, cached for 300 seconds and never used past that. An unknown key id forces one early read, at most once every 30 seconds; a failed read is not repeated for 5 seconds; concurrent callers, threads or tasks, share one download.
+- **A session token does not authorize a payment.** `is_payment_scope` (`agent:approve`, `approve_*`, `*:spend`): such a scope cannot be required (`ValueError`) and is dropped from `BearerPrincipal.scopes`.
+- **Added: `protected_resource_metadata(...)` and `protected_resource_metadata_url(resource)`**, the RFC 9728 document and where to serve it, and `examples/fastapi_bearer_example.py`.
+- `verify_receipt` selects its key through the new `receipts.unique_jwk`, which the bearer verifier shares. Its answers do not change.
+- Not in this release: the TypeScript twin, and the consumers (Execution Market, describe.net). The issuer has to list a server before it issues tokens for it.
+- Tests (offline, keys made in the test): `tests/test_bearer.py`; `tests/fixtures/bearer-cases.json` holds the decisions, challenges and metadata URLs without any key, for the TypeScript twin to run too; one mutant per guard.
+
 ## [0.117.0] - 2026-12-24
 
 - **Changed: the recipient of an EVM payment is signed and sent in its EIP-55 checksum form, and one with a wrong checksum is refused before anything is signed**, as the TypeScript SDK does (`ethers.getAddress`). One function reads it, `uvd_x402_sdk.evm_address.normalize_evm_address`:
