@@ -8,7 +8,7 @@ failure scenarios in the payment flow.
 import json
 import re
 from decimal import Decimal
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Iterator
 
 
 #: How much of the facilitator's response body a :class:`PaymentSettlementError`
@@ -378,6 +378,9 @@ def write_retry_is_safe(reason: Optional[str]) -> bool:
     return reason in WRITE_NOT_ATTEMPTED_REASONS
 
 
+_SUBMITTED = "transaction_already_submitted"
+
+
 #: ``error`` tokens, without their `` (ref: …)`` suffix, with which x402-rs says
 #: a settle may have left it (``docs/settle-errors.md``, "May be on chain").
 #: From 2.39.6 on the first four also carry ``retryable: false``; up to 2.39.5
@@ -393,12 +396,51 @@ SETTLE_MAY_HAVE_SENT_ERRORS = frozenset(
         "receipt_pending",
         "receipt_response_unreadable",
         "idempotency_cache_corrupt",
-        "transaction_already_submitted",
+        _SUBMITTED,
     }
 )
 
 #: The `` (ref: <uuid>)`` x402-rs appends to an opaque ``error`` token.
 _REF_SUFFIX = re.compile(r"\s*\(ref: [^)]*\)\s*$")
+
+
+_CODE_FIELDS = ("code", "errorCode", "error_code", "error", "reason", "status")
+
+
+def _normalised_code(value: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def _is_submitted(value: Any) -> bool:
+    return isinstance(value, str) and _normalised_code(value) == _normalised_code(_SUBMITTED)
+
+
+def _structured_codes(data: Any) -> Iterator[Any]:
+    """Walk the existing HTTP code fields, including nested error objects."""
+    pending = [data]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, list):
+            pending.extend(current)
+        elif isinstance(current, dict):
+            for field in _CODE_FIELDS:
+                value = current.get(field)
+                if value is not None:
+                    yield value
+            # Only this new code is recognized in the two protocol reason fields.
+            for field in ("errorReason", "invalidReason"):
+                if _is_submitted(current.get(field)):
+                    yield _SUBMITTED
+            pending.extend(v for v in current.values() if isinstance(v, (dict, list)))
+
+
+def _submission_code(data: Any) -> Optional[str]:
+    """Read only failure codes. A message, payer or receipt is never a reason."""
+    if isinstance(data, dict) and any(
+        _is_submitted(data.get(field)) for field in ("error", "reason", "errorReason", "invalidReason")
+    ):
+        return _SUBMITTED
+    return None
 
 
 #: The spellings the facilitator uses for a transaction hash, across endpoints
@@ -446,7 +488,8 @@ def parse_facilitator_error_body(response_body: Optional[str]) -> Dict[str, Any]
 
     Returns ``transaction``, ``payment_id``, ``error_code``, ``reason``,
     ``retryable`` and ``safe_to_retry`` (the body's ``safeToRetry``); each is
-    ``None`` when the facilitator did not state it.
+    ``None`` when the facilitator did not state it. The submission code is
+    canonical when a structured field reports an earlier submission.
     """
     empty: Dict[str, Any] = {
         "transaction": None,
@@ -455,6 +498,7 @@ def parse_facilitator_error_body(response_body: Optional[str]) -> Dict[str, Any]
         "reason": None,
         "retryable": None,
         "safe_to_retry": None,
+        "submission_code": None,
     }
     if not response_body:
         return empty
@@ -470,7 +514,9 @@ def parse_facilitator_error_body(response_body: Optional[str]) -> Dict[str, Any]
     reason = parsed.get("reason")
     retryable = parsed.get("retryable")
     safe_to_retry = parsed.get("safeToRetry")
+    submission = _SUBMITTED if any(_is_submitted(v) for v in _structured_codes(parsed)) else None
     return {
+        "submission_code": submission,
         "transaction": body_tx_hash(parsed),
         "payment_id": str(payment_id) if isinstance(payment_id, str) and payment_id else None,
         "error_code": str(error_code) if isinstance(error_code, str) and error_code else None,
@@ -565,6 +611,8 @@ class FacilitatorError(X402Error):
         """
         token = _REF_SUFFIX.sub("", fields.get("error_code") or "")
         reason = reason if reason is not None else fields.get("reason")
+        if fields.get("submission_code") or _is_submitted(reason):
+            token = _SUBMITTED
         if (
             fields.get("retryable") is False
             or fields.get("transaction") is not None
@@ -678,6 +726,9 @@ class FacilitatorError(X402Error):
         self.retryable = retryable
         self.transaction = fields["transaction"]
         self.payment_id = fields["payment_id"]
+        self.submission_code = fields["submission_code"]
+        if _is_submitted(reason):
+            self.submission_code = _SUBMITTED
         self.error_code = fields["error_code"]
         self.safe_to_retry = self._safe_to_retry_verdict(
             status_code, fields, reason, self.receipt

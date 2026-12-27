@@ -52,6 +52,11 @@ from uvd_x402_sdk.exceptions import (
     StackKeyRedirectError,
     MAX_RETRY_AFTER_SECONDS,
     _REF_SUFFIX,
+    _structured_codes,
+    _SUBMITTED,
+    _is_submitted,
+    _normalised_code,
+    _submission_code,
     body_tx_hash,
     parse_facilitator_error_body,
     parse_retry_after,
@@ -337,6 +342,13 @@ def _facilitator_error_tx_hash(exc: FacilitatorError) -> Optional[str]:
     return exc.transaction
 
 
+def _failure_reason(
+    data: Dict[str, Any], reason: Optional[str], message: Optional[str]
+) -> Optional[str]:
+    """Keep the message fallback without promoting prose to a submission code."""
+    return _submission_code(data) or reason or (None if _is_submitted(message) else message)
+
+
 def _facilitator_reason(body: Optional[str]) -> Optional[str]:
     """Pull the facilitator's ``reason`` out of an error body, tolerantly.
 
@@ -414,6 +426,26 @@ class _Binding:
     receipt_context: Optional[str]
     brought: bool
     may_have_admitted: bool = False
+    # Evidence belongs to one handling, including its timeout checks.
+    submission_failure: Optional[X402Error] = None
+
+    def final_failure(self, exc: Exception) -> Exception:
+        """Keep submission evidence, including a later hash or receipt if sent."""
+        previous = self.submission_failure
+        if previous is None or previous is exc:
+            return exc
+        if isinstance(exc, FacilitatorError) and exc.transaction and not is_transient_error(exc):
+            return exc  # The hash already prevents another payment and names the payment ID.
+        transaction = _broadcast_transaction(exc) if isinstance(exc, X402Error) else None
+        receipt = getattr(exc, "receipt", None)
+        if transaction or receipt:
+            return PaymentSettlementError(
+                "Payment settlement remains unconfirmed",
+                reason=_SUBMITTED,
+                tx_hash=transaction,
+                receipt=receipt,
+            )
+        return previous
 
     def headers(self) -> Dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -654,10 +686,9 @@ _SPENT_NONCE_CODES = frozenset(
         # The signed transaction was already taken by another settle, in flight
         # or settled. The answer names no transaction, so nothing else in it
         # says that the payment may have moved.
-        "transactionalreadysubmitted",
+        _normalised_code(_SUBMITTED),
     }
 )
-_SPENT_NONCE_CODE_FIELDS = ("code", "errorCode", "error_code", "error", "reason", "status")
 _SPENT_NONCE_PHRASES = (
     "already used",
     "already settled",
@@ -674,25 +705,14 @@ _SPENT_NONCE_STEMS = ("used", "spent", "consumed", "duplicate", "replay")
 _NOT_SPENT_WORDS = re.compile(r"\b(?:refused|unused)\b")
 
 
-def _normalised_code(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(value).lower())
-
-
 def _spent_nonce_code(data: Any) -> Optional[str]:
     """A spent-nonce code anywhere in ``data`` (nested dicts and lists), verbatim."""
-    pending = [data]
-    while pending:
-        current = pending.pop()
-        if isinstance(current, list):
-            pending.extend(current)
+    for value in _structured_codes(data):
+        code = _normalised_code(value)
+        if code == _normalised_code(_SUBMITTED) and not isinstance(value, str):
             continue
-        if not isinstance(current, dict):
-            continue
-        for field in _SPENT_NONCE_CODE_FIELDS:
-            value = current.get(field)
-            if value is not None and _normalised_code(value) in _SPENT_NONCE_CODES:
-                return str(value)
-        pending.extend(v for v in current.values() if isinstance(v, (dict, list)))
+        if code in _SPENT_NONCE_CODES:
+            return str(value)
     return None
 
 
@@ -769,7 +789,9 @@ def _classified_body(exc: X402Error) -> Any:
 
 
 def _spent_nonce_code_of(exc: X402Error) -> Optional[str]:
-    """The spent-nonce code in ``exc``'s details or facilitator JSON body, verbatim."""
+    """The structured spent-nonce code, canonical for a submission."""
+    if isinstance(exc, FacilitatorError) and exc.submission_code:
+        return exc.submission_code
     body_text = _classified_body(exc)
     try:
         body = json.loads(body_text) if body_text else None
@@ -1044,6 +1066,8 @@ def _may_have_settled_response(
     ``transaction`` / ``paymentId`` at the top level when it sent them.
     """
     body: Dict[str, Any] = dict(exc.to_dict())
+    if isinstance(exc, FacilitatorError) and exc.submission_code:
+        body["details"] = {"reason": _SUBMITTED}
     body["message"] = (
         _MAY_HAVE_SETTLED_MESSAGE if transaction is not None
         else _MAY_HAVE_SETTLED_NO_TRANSACTION_MESSAGE
@@ -1079,6 +1103,9 @@ def _spent_authorization_response(
     code = _spent_nonce_code_of(exc)
     if code is not None:
         body["reason"] = code
+    if _is_submitted(code):
+        # A timeout check or an earlier attempt can carry seller-only data.
+        body["details"] = {"reason": _SUBMITTED}
     return 409, body, _with_receipt({"Content-Type": "application/json"}, exc)
 
 
@@ -2316,7 +2343,7 @@ class X402Client:
             if not verify_response.isValid:
                 raise PaymentVerificationError(
                     message=f"Payment verification failed: {verify_response.message}",
-                    reason=verify_response.invalidReason,
+                    reason=_submission_code(data) or verify_response.invalidReason,
                     errors=verify_response.errors,
                     receipt=verify_response.receipt,
                     status_code=response.status_code,
@@ -2428,14 +2455,8 @@ class X402Client:
         extra: Optional[Dict[str, Any]] = None,
     ) -> SettleResponse:
         """The settle of one handling: its attempts all carry ``binding``."""
-        if not retry:
-            return self._settle_once(
-                payload, expected_amount_usd, pay_to=pay_to,
-                asset=asset, eip712_domain=eip712_domain,
-                token_decimals=token_decimals, binding=binding, extra=extra,
-            )
-
-        for attempt in range(1, SETTLE_RETRY_ATTEMPTS + 1):
+        attempts = SETTLE_RETRY_ATTEMPTS if retry else 1
+        for attempt in range(1, attempts + 1):
             try:
                 return self._settle_once(
                     payload, expected_amount_usd, pay_to=pay_to,
@@ -2443,8 +2464,15 @@ class X402Client:
                     token_decimals=token_decimals, binding=binding, extra=extra,
                 )
             except Exception as exc:
-                if attempt == SETTLE_RETRY_ATTEMPTS or not _is_retryable_settle_error(exc):
-                    raise
+                # A later refusal cannot disprove an earlier submission. A
+                # successful response still returns directly from the loop.
+                if isinstance(exc, FacilitatorError) and exc.submission_code:
+                    binding.submission_failure = exc
+                if attempt == attempts or not _is_retryable_settle_error(exc):
+                    failure = binding.final_failure(exc)
+                    if failure is exc:
+                        raise
+                    raise failure from exc
                 # The server's own Retry-After wins when it asks for LONGER
                 # than the exponential schedule. The writer lease sends
                 # `Retry-After: 5` while the local schedule sleeps 1s then 2s,
@@ -2510,8 +2538,8 @@ class X402Client:
                 (``SettleResponse.proof_of_payment`` dumped by alias), or
                 ``None`` without one.
               - ``safe_to_retry`` (Optional[bool]): on failure,
-                ``FacilitatorError.safe_to_retry``; ``None`` for any other
-                error and on success.
+                ``FacilitatorError.safe_to_retry`` or False for a submission
+                reported by a failed settle. Otherwise None.
 
             ``tx_hash``, ``payment_id`` and ``error_code`` are what turns a
             refusal to retry into something the caller can act on: without
@@ -2539,6 +2567,9 @@ class X402Client:
                 safe_to_retry = exc.safe_to_retry
             elif isinstance(exc, PaymentSettlementError):
                 tx_hash = exc.tx_hash
+                if _is_submitted(exc.reason):
+                    error_code = _SUBMITTED
+                    safe_to_retry = False
             return {
                 "success": False,
                 "tx_hash": tx_hash,
@@ -2640,7 +2671,7 @@ class X402Client:
                 raise PaymentSettlementError(
                     message=f"Payment settlement failed: {rejected.invalidReason}",
                     network=payload.network,
-                    reason=rejected.invalidReason or rejected.message,
+                    reason=_failure_reason(data, rejected.invalidReason, rejected.message),
                     receipt=rejected.receipt,
                     status_code=response.status_code,
                     error_reason=rejected.invalidReason,
@@ -2657,7 +2688,7 @@ class X402Client:
                     # A failed settle that names a transaction was mined and
                     # reverted: the hash is where the buyer looks.
                     tx_hash=_extract_tx_hash_from_body(data),
-                    reason=settle_response.errorReason or settle_response.message,
+                    reason=_failure_reason(data, settle_response.errorReason, settle_response.message),
                     receipt=settle_response.receipt,
                     status_code=response.status_code,
                     error_reason=settle_response.errorReason,
@@ -2680,7 +2711,7 @@ class X402Client:
             )
             binding.may_have_admitted = True
             fallback = self._check_settle_fallback(
-                settle_request, settle_timeout, facilitator_url, headers=headers
+                settle_request, settle_timeout, facilitator_url, headers=headers, binding=binding
             )
             if fallback:
                 fallback.idempotency_key = binding.key
@@ -2696,6 +2727,7 @@ class X402Client:
         settle_timeout: float,
         facilitator_url: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
+        binding: Optional[_Binding] = None,
     ) -> Optional[SettleResponse]:
         """
         Check on-chain state after a settle timeout.
@@ -2722,6 +2754,8 @@ class X402Client:
 
         Returns:
             SettleResponse if payment was confirmed on-chain, None otherwise.
+            A reported submission is retained on the binding while the timeout
+            continues to govern the retry schedule.
 
         Raises:
             FacilitatorError: The ``202 settlement_in_progress`` itself when the
@@ -2762,15 +2796,38 @@ class X402Client:
                 )
                 refuse_redirect(response, "settle")
                 if response.status_code == 200:
-                    settle_response = SettleResponse(**response.json())
-                    if settle_response.success:
-                        settle_response.idempotent_replayed = _response_replayed(response)
-                        tx_hash = settle_response.get_transaction_hash()
+                    data = response.json()
+                    revalidated = "success" not in data and data.get("isValid") is False
+                    submitted = _submission_code(data)
+                    # A malformed optional field can defeat model validation.
+                    # Keep the explicit failure before parsing its receipt.
+                    failed = data.get("success") is False or revalidated
+                    if binding is not None and submitted and failed:
+                        binding.submission_failure = PaymentSettlementError(
+                            "Payment settlement remains unconfirmed", reason=submitted
+                        )
+                    result: Union[VerifyResponse, SettleResponse]
+                    if revalidated:
+                        result = VerifyResponse(**data)
+                    else:
+                        result = SettleResponse(**data)
+                    if isinstance(result, SettleResponse) and result.success:
+                        result.idempotent_replayed = _response_replayed(response)
+                        tx_hash = result.get_transaction_hash()
                         logger.info(
                             f"Fallback confirmed payment on-chain! "
-                            f"TX: {tx_hash}, Payer: {settle_response.payer}"
+                            f"TX: {tx_hash}, Payer: {result.payer}"
                         )
-                        return settle_response
+                        return result
+                    if binding is not None and submitted:
+                        binding.submission_failure = PaymentSettlementError(
+                            "Payment settlement remains unconfirmed",
+                            reason=_SUBMITTED,
+                            receipt=result.receipt,
+                            tx_hash=_extract_tx_hash_from_body(data),
+                            status_code=200,
+                            response_body=_response_text(response),
+                        )
                     break
                 refusal = FacilitatorError(
                     message=(
@@ -2787,6 +2844,9 @@ class X402Client:
                 logger.warning(f"Fallback check failed: {e}")
                 break
 
+            if binding is not None and refusal.submission_code:
+                binding.submission_failure = refusal
+                break
             if admitted_authorization_code(refusal) is not None:
                 logger.warning(
                     "Fallback check: the facilitator had already admitted this authorization "

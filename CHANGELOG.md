@@ -4,10 +4,9 @@
 
 ## [0.118.1] - 2026-12-26
 
-- **[money] Fixed: a settle answered `transaction_already_submitted` is no longer read as a rejection.** The code says another settle already took the same signed transaction, in flight or settled, and the answer names no transaction. `payment_failure_verdict` said `rejected` (`may_ask_new_payment` true) for a `200 success: false` with it, and the middlewares and decorators answered their own `402` / `400`, which asks the buyer to sign another payment. It is now `unconfirmed`, and they answer `409` with `reason: "transaction_already_submitted"`, `spentNonceEvidence: "structured"` and `retryable: false`. The same from `/verify`, and as the `error` of an HTTP error, where a `5xx` was `503` + `Retry-After` and most settle `4xx`s were `500`.
-- **[money] Fixed: `FacilitatorError.safe_to_retry` (and `try_settle_payment()["safe_to_retry"]`) is `False` for an HTTP error with that code**, not `None`: `SETTLE_MAY_HAVE_SENT_ERRORS` lists it.
-- It is compared as the other spent codes are (lowercase, separators stripped, the whole value): `TRANSACTION_ALREADY_SUBMITTED` and `transaction-already-submitted` are the code, `transaction_submitted` is not. No other code changes its verdict, and `retry=True` sends what it sent before.
-- Tests (offline): `tests/test_transaction_already_submitted.py`, and three rows in `tests/test_payment_failure_verdict.py` that check the answer of the 12 entry points.
+- **[money] Treat `transaction_already_submitted` as evidence of a possible payment.** A failed verification or settlement carrying this structured code is `unconfirmed`. When this code decides the response, integrations return `409` and direct the buyer to check the payment before signing again. A transaction hash takes precedence when the failure names one.
+- A settlement keeps that evidence across attempts and timeout checks under the same purchase binding. A confirmed success still returns normally. `try_settle_payment` reports `safe_to_retry=False` for this submission signal, including its normalized spellings. The opt-in retry loop still follows the transport and HTTP retry policy.
+- Offline coverage in `tests/test_transaction_already_submitted.py` and the integration matrix in `tests/test_payment_failure_verdict.py`.
 
 ## [0.118.0] - 2026-12-25
 
