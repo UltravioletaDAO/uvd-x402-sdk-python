@@ -110,6 +110,19 @@ CASES: dict[str, Case] = {
         lambda: facilitator(503, {"error": "idempotency_cache_corrupt"}, operation="settle"), U, U
     ),
     "500 nonce_already_used": Case(lambda: facilitator(500, {"error": "nonce_already_used"}), U, U),
+    # Another settle took the same signed transaction; no transaction is named.
+    "settle transaction_already_submitted": Case(
+        lambda: PaymentSettlementError("not settled", reason="transaction_already_submitted"),
+        U, U,
+    ),
+    "409 transaction_already_submitted on settle": Case(
+        lambda: facilitator(409, {"error": "transaction_already_submitted"}, operation="settle"),
+        U, U,
+    ),
+    "verify transaction_already_submitted": Case(
+        lambda: PaymentVerificationError("not valid", reason="transaction_already_submitted"),
+        U, U,
+    ),
     # No verdict: the same credential later.
     "503 with Retry-After": Case(
         lambda: facilitator(503, {"error": "upstream_rpc_unavailable"}, retry_after=7.0), T, T
@@ -442,6 +455,12 @@ HTTP_CASES: dict[str, HttpCase] = {
         VERIFIED, (500, {"error": "nonce_already_used"}, {}), 409, U),
     "settle nonce_already_used": HttpCase(
         VERIFIED, _settle_failed("nonce_already_used"), 409, U),
+    "settle transaction_already_submitted": HttpCase(
+        VERIFIED, _settle_failed("transaction_already_submitted"), 409, U),
+    "409 transaction_already_submitted on settle": HttpCase(
+        VERIFIED, (409, {"error": "transaction_already_submitted"}, {}), 409, U),
+    "verify transaction_already_submitted": HttpCase(
+        _verdict_answer("transaction_already_submitted"), SETTLED, 409, U),
     "503 with Retry-After": HttpCase(
         VERIFIED, (503, {"error": "upstream_rpc_unavailable"}, {"Retry-After": "7"}), 503, T),
     "429": HttpCase(VERIFIED, (429, {"error": "rate_limited"}, {}), 503, T),

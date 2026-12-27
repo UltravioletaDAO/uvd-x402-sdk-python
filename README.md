@@ -1760,7 +1760,8 @@ x402 = FastAPIX402(app, config=config, binding_store=PostgresBindingStore(pool))
 
 `is_spent_nonce_error(exc)` says whether a failure means the authorization was **already
 used**; `spent_nonce_evidence(exc)` also says how it knows: `"structured"` for a code
-(`nonce_already_used`, `alreadySettled`, `idempotency_key_conflict`, …, normalised, anywhere in
+(`nonce_already_used`, `alreadySettled`, `idempotency_key_conflict`,
+`transaction_already_submitted`, …, normalised, anywhere in
 the details or the facilitator's JSON body) or `"wording"` for free text. The wording match is
 tarotof's substring match (it reads `NonceAlreadyUsed` and `NonceReused { .. }` inside prose and
 structs) minus two measured words that contain "used" without meaning it: `refused` and `unused`.
@@ -1825,7 +1826,7 @@ re-send a credential the facilitator genuinely rejected.
 | `safe_to_retry` | When | What to do |
 |---|---|---|
 | `True` | a `5xx` with `safeToRetry: true` (the receipt rail), or a writer-lease `reason` in `WRITE_NOT_ATTEMPTED_REASONS` | resend the same request, same `Idempotency-Key` |
-| `False` | `retryable: false`, a `transaction`, a receipt `pending` / `unknown`, an `error` in `SETTLE_MAY_HAVE_SENT_ERRORS` (`settlement_unconfirmed`, `broadcast_uncertain`, `receipt_pending`, `receipt_response_unreadable`, `idempotency_cache_corrupt`), a `reason` in `WRITE_AMBIGUOUS_REASONS` (`forward_unconfirmed`, `forward_failed`), `202 settlement_in_progress`, an admitted authorization's `409` | the payment may be on chain: look it up, never sign again |
+| `False` | `retryable: false`, a `transaction`, a receipt `pending` / `unknown`, an `error` in `SETTLE_MAY_HAVE_SENT_ERRORS` (`settlement_unconfirmed`, `broadcast_uncertain`, `receipt_pending`, `receipt_response_unreadable`, `idempotency_cache_corrupt`, `transaction_already_submitted`), a `reason` in `WRITE_AMBIGUOUS_REASONS` (`forward_unconfirmed`, `forward_failed`), `202 settlement_in_progress`, an admitted authorization's `409` | the payment may be on chain: look it up, never sign again |
 | `None` | anything else: a refusal, no answer at all, `upstream_rpc_unavailable`, `upstream_nonce_or_mempool`, `upstream_rate_limited`, `facilitator_signer_unfunded` | the facilitator did not say; `retryable` still says whether it is transient |
 
 `forward_failed` and the four tokens of the last row mean "nothing was sent" from x402-rs

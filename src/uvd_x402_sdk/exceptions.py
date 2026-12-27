@@ -384,7 +384,8 @@ def write_retry_is_safe(reason: Optional[str]) -> bool:
 #: ``broadcast_uncertain`` and ``receipt_pending`` did not, which is why they are
 #: named here. ``idempotency_cache_corrupt`` (``503``) is answered only when a
 #: settle of this same request under this key already SUCCEEDED and its cached
-#: answer cannot be read back.
+#: answer cannot be read back. ``transaction_already_submitted``: this settle
+#: sent nothing, and another one that took the same signed transaction may have.
 SETTLE_MAY_HAVE_SENT_ERRORS = frozenset(
     {
         "settlement_unconfirmed",
@@ -392,6 +393,7 @@ SETTLE_MAY_HAVE_SENT_ERRORS = frozenset(
         "receipt_pending",
         "receipt_response_unreadable",
         "idempotency_cache_corrupt",
+        "transaction_already_submitted",
     }
 )
 
