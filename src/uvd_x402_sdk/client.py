@@ -651,6 +651,10 @@ _SPENT_NONCE_CODES = frozenset(
         # final, and is_transient_error() reads it (503, the same request later).
         "authorizationalreadysettled",
         "receiptrequestconflict",
+        # The signed transaction was already taken by another settle, in flight
+        # or settled. The answer names no transaction, so nothing else in it
+        # says that the payment may have moved.
+        "transactionalreadysubmitted",
     }
 )
 _SPENT_NONCE_CODE_FIELDS = ("code", "errorCode", "error_code", "error", "reason", "status")

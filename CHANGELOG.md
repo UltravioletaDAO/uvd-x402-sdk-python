@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.118.1] - 2026-12-26
+
+- **[money] Fixed: a settle answered `transaction_already_submitted` is no longer read as a rejection.** The code says another settle already took the same signed transaction, in flight or settled, and the answer names no transaction. `payment_failure_verdict` said `rejected` (`may_ask_new_payment` true) for a `200 success: false` with it, and the middlewares and decorators answered their own `402` / `400`, which asks the buyer to sign another payment. It is now `unconfirmed`, and they answer `409` with `reason: "transaction_already_submitted"`, `spentNonceEvidence: "structured"` and `retryable: false`. The same from `/verify`, and as the `error` of an HTTP error, where a `5xx` was `503` + `Retry-After` and most settle `4xx`s were `500`.
+- **[money] Fixed: `FacilitatorError.safe_to_retry` (and `try_settle_payment()["safe_to_retry"]`) is `False` for an HTTP error with that code**, not `None`: `SETTLE_MAY_HAVE_SENT_ERRORS` lists it.
+- It is compared as the other spent codes are (lowercase, separators stripped, the whole value): `TRANSACTION_ALREADY_SUBMITTED` and `transaction-already-submitted` are the code, `transaction_submitted` is not. No other code changes its verdict, and `retry=True` sends what it sent before.
+- Tests (offline): `tests/test_transaction_already_submitted.py`, and three rows in `tests/test_payment_failure_verdict.py` that check the answer of the 12 entry points.
+
 ## [0.118.0] - 2026-12-25
 
 - **Added: `BearerVerifier` (`uvd_x402_sdk.bearer`, also top level), which verifies the access tokens of the stack's OAuth issuer at the server that receives them.** `BearerVerifier(issuers=..., resource=..., required_scopes=...)`; `verify(authorization)` and `verify_async(authorization)` take the `Authorization` value (or the list of its values) and return a `BearerPrincipal` (`wallet`, `subject`, `issuer`, `audience`, `scopes`, `client_id`, `token_id`, `session_id`, `issued_at`, `expires_at`, `via="bearer"`) or raise `BearerError` with a stable `code` and its `status`. ES256 only; `typ` `at+jwt`; an exact `aud`; `exp`, `nbf` and `iat` with a margin of at most 60 seconds; at most 900 seconds of life; no delegated (`act`) token. New extra: `bearer` (`cryptography>=42.0.0`), included in `all`. The module imports without it and `BearerVerifier` raises `ImportError` when built.
