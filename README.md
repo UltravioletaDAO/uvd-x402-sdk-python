@@ -1762,19 +1762,7 @@ x402 = FastAPIX402(app, config=config, binding_store=PostgresBindingStore(pool))
 used**; `spent_nonce_evidence(exc)` also says how it knows: `"structured"` for a code
 (`nonce_already_used`, `alreadySettled`, `idempotency_key_conflict`,
 `transaction_already_submitted`, …, normalised, anywhere in
-structured code fields in the details or the facilitator's HTTP error body) or `"wording"` for free text.
-
-For `transaction_already_submitted`, failed verify and settle verdicts use top-level
-`error`, `reason`, `errorReason`, `invalidReason`, `code`, `errorCode`, `error_code` and `status`.
-The client recognizes the facilitator's ` (ref: …)` suffix on error tokens.
-It retains a reported submission and reconciliation references during that settle,
-including its timeout checks. A confirmed success resolves the purchase. A receipt-rail
-conflict takes priority and ends automatic resends. The integration response uses the
-canonical reason and carries the receipt in the payment response headers when available.
-`safe_to_retry=False` tells callers to reconcile. The opt-in `retry=True` loop can still
-repeat the same bound request on a retryable failure.
-
-The wording match is
+the details or the facilitator's JSON body) or `"wording"` for free text. The wording match is
 tarotof's substring match (it reads `NonceAlreadyUsed` and `NonceReused { .. }` inside prose and
 structs) minus two measured words that contain "used" without meaning it: `refused` and `unused`.
 It leans to the false positive on purpose: "check, you may have paid already" costs a lookup.

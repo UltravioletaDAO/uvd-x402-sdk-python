@@ -574,26 +574,3 @@ def test_an_exception_after_a_settle_200_is_not_a_rejection_by_default(
     assert verdict.kind == U and not verdict.may_ask_new_payment
     # Taken as given when the caller says so.
     assert payment_failure_verdict(exc, settle_attempted=False).kind == R
-
-
-@pytest.mark.parametrize("mount", list(SITES), ids=lambda mount: mount.__name__)
-@pytest.mark.parametrize("code,status", [
-    ("authorization_in_flight", 503), ("receipt_request_conflict", 409),
-    ("authorization_already_settled", 409), ("transaction_already_submitted", 500),
-])
-def test_public_reconciliation_response(scripted, mount, code: str, status: int) -> None:  # noqa: F811
-    details = {"error": code, "reason": "transaction_already_submitted", "operatorId": "internal"}
-    details.update(paymentId=PAYMENT_ID)
-    if status != 503:
-        details.update(transaction=TX)
-    if status == 500:
-        details.update(error="internal")
-    site = mount(scripted(verify=VERIFIED, settle=(409, details, {})))
-    actual, body, _ = site.get(x_payment())
-    assert actual == status and site.delivered == 0
-    assert "internal" not in json.dumps(body)
-    public = body.get("detail", body)
-    assert public["reason"] == code
-    assert public["paymentId"] == PAYMENT_ID
-    if status != 503:
-        assert public["transaction"] == TX
