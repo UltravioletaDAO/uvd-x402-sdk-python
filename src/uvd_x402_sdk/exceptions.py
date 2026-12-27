@@ -158,6 +158,7 @@ class PaymentSettlementError(X402Error):
         reason: Optional[str] = None,
         receipt: Optional[Any] = None,
         *,
+        payment_id: Optional[str] = None,
         status_code: Optional[int] = None,
         error_reason: Optional[str] = None,
         response_body: Optional[str] = None,
@@ -178,6 +179,7 @@ class PaymentSettlementError(X402Error):
         )
         self.network = network
         self.tx_hash = tx_hash
+        self.payment_id = payment_id
         self.reason = reason
         self.status_code = status_code
         self.error_reason = error_reason
@@ -412,7 +414,10 @@ def _normalised_code(value: Any) -> str:
 
 
 def _is_submitted(value: Any) -> bool:
-    return isinstance(value, str) and _normalised_code(value) == _normalised_code(_SUBMITTED)
+    return (
+        isinstance(value, str)
+        and _normalised_code(_REF_SUFFIX.sub("", value)) == _normalised_code(_SUBMITTED)
+    )
 
 
 def _structured_codes(data: Any) -> Iterator[Any]:
@@ -437,7 +442,7 @@ def _structured_codes(data: Any) -> Iterator[Any]:
 def _submission_code(data: Any) -> Optional[str]:
     """Read only failure codes. A message, payer or receipt is never a reason."""
     if isinstance(data, dict) and any(
-        _is_submitted(data.get(field)) for field in ("error", "reason", "errorReason", "invalidReason")
+        _is_submitted(data.get(field)) for field in (*_CODE_FIELDS, "errorReason", "invalidReason")
     ):
         return _SUBMITTED
     return None
@@ -465,13 +470,14 @@ def body_tx_hash(body: Any) -> Optional[str]:
     if not isinstance(body, dict):
         return None
     tx = body.get("transaction")
-    if isinstance(tx, dict) and tx.get("hash"):
-        return str(tx["hash"])
+    if isinstance(tx, dict):
+        tx = tx.get("hash")
     if isinstance(tx, str) and tx:
         return tx
     for key in _TX_HASH_KEYS:
-        if body.get(key):
-            return str(body[key])
+        value = body.get(key)
+        if isinstance(value, str) and value:
+            return value
     return None
 
 
@@ -506,15 +512,15 @@ def parse_facilitator_error_body(response_body: Optional[str]) -> Dict[str, Any]
         parsed = json.loads(response_body)
     except (ValueError, TypeError):
         return empty
+    submission = _SUBMITTED if any(_is_submitted(v) for v in _structured_codes(parsed)) else None
     if not isinstance(parsed, dict):
-        return empty
+        return {**empty, "submission_code": submission}
 
     payment_id = parsed.get("paymentId") or parsed.get("payment_id")
     error_code = parsed.get("error")
     reason = parsed.get("reason")
     retryable = parsed.get("retryable")
     safe_to_retry = parsed.get("safeToRetry")
-    submission = _SUBMITTED if any(_is_submitted(v) for v in _structured_codes(parsed)) else None
     return {
         "submission_code": submission,
         "transaction": body_tx_hash(parsed),

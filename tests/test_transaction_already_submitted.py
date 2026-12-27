@@ -190,7 +190,9 @@ def test_a_code_that_only_looks_like_it_is_still_a_rejection(code: str) -> None:
 Step = Union[Answer, type[Exception]]
 
 
-def _facilitator(*settles: Step, verify: Answer = VERIFIED) -> tuple[X402Client, list[str | None]]:
+def _facilitator(
+    *settles: Step, verify: Answer = VERIFIED, bound: bool = True
+) -> tuple[X402Client, list[str | None]]:
     """A client whose facilitator answers each ``/settle`` with the next step,
     and the ``Idempotency-Key`` of every one that arrived."""
     pending = list(settles)
@@ -209,6 +211,7 @@ def _facilitator(*settles: Step, verify: Answer = VERIFIED) -> tuple[X402Client,
     client = X402Client(
         recipient_address=RECIPIENT,
         facilitator_url="http://facilitator.invalid",
+        send_idempotency_key=bound,
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     return client, keys
@@ -425,6 +428,248 @@ def test_with_a_binding_store_neither_presentation_is_a_rejection() -> None:
         ))
 
     assert len(keys) == 2 and len(set(keys)) == 1
+
+
+_CONFLICTS = [
+    ("authorization_already_settled", 409),
+    ("authorization_in_flight", 503),
+    ("receipt_request_conflict", 409),
+]
+
+
+@pytest.mark.parametrize("code,status", _CONFLICTS)
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("path", ["settle", "check", "revalidate", "check-revalidate"])
+def test_purchase_conflict_takes_priority(
+    code: str, status: int, retry: bool, bound: bool, path: str
+) -> None:
+    receipt = _receipt("pending", None, None) if status == 503 else _receipt("confirmed", "0x1234", None)
+    metadata = {"receipt": receipt, "operatorId": "internal"}
+    conflict = 409, {"error": code, "reason": CODE, **metadata}, {}
+    invalid = 200, {"isValid": False, "invalidReason": code, "error": CODE, **metadata}, {}
+    replay = 200, {"success": True, "transaction": "0x1234"}, {"Idempotent-Replayed": "true"}
+    steps: list[Step] = []
+    if path.startswith("check"):
+        steps.append(httpx.ReadTimeout)
+    steps.append(invalid if path.endswith("revalidate") else conflict)
+    client, keys = _facilitator(*steps, replay, bound=bound)
+    payload = client.extract_payload(x_payment())
+    exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=retry))
+    assert len(keys) == len(steps)
+    assert all(bool(key) == bound for key in keys)
+    assert client_module.admitted_authorization_code(exc) == code
+    assert getattr(exc, "receipt").status == receipt["status"]
+    answer = client_module._undelivered_response(exc)
+    assert answer is not None
+    assert answer[0] == status and answer[1]["reason"] == code
+    assert answer[1]["safeToReplay"] is False
+    assert answer[1].get("safeToRetry", False) is False
+    assert "internal" not in json.dumps(answer[1])
+    assert "PAYMENT-RESPONSE" in answer[2]
+
+
+@pytest.mark.parametrize("field", ["code", "errorCode", "error_code"])
+@pytest.mark.parametrize("path", ["verify", "settle", "revalidate", "check", "check-revalidate"])
+def test_protocol_code_fields_on_a_failed_verdict(field: str, path: str) -> None:
+    shape = {"success": False} if path in ("settle", "check") else {"isValid": False}
+    failure = 200, {**shape, field: CODE}, {}
+    steps: list[Step] = [httpx.ReadTimeout] if path.startswith("check") else []
+    client, _ = _facilitator(*steps, failure, _http(403, "denied"), verify=failure)
+    payload = client.extract_payload(x_payment())
+    if path == "verify":
+        exc = _raised(lambda: client.verify_payment(payload, PRICE))
+    else:
+        exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=True))
+    _assert_unconfirmed(exc)
+
+
+@pytest.mark.parametrize("body", [
+    {"error": " TRANSACTION-ALREADY-SUBMITTED (ref: abc) "},
+    [{"error": CODE}],
+])
+def test_http_submission_policy(body: Any) -> None:
+    initial: Any = 503, body, {}
+    client, _ = _facilitator(initial, _http(403, "denied"))
+    payload = client.extract_payload(x_payment())
+    exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=True))
+    _assert_unconfirmed(exc)
+    assert isinstance(exc, FacilitatorError) and exc.safe_to_retry is False
+    client, _ = _facilitator(initial)
+    assert client.try_settle_payment(payload, PRICE)["safe_to_retry"] is False
+
+
+@pytest.mark.parametrize("metadata", [
+    {"payer": {"code": CODE}}, {"receipt": {"code": CODE}}, {"message": CODE},
+    {"error": CODE + "_other (ref: abc)"}, {"error": CODE + " (ref: abc) more"},
+    {"error": "0X" + CODE}, {"error": None}, {"code": "  "}, {"errorCode": {}},
+])
+def test_only_top_level_failure_codes_count(metadata: dict[str, Any]) -> None:
+    assert exceptions_module._submission_code(metadata) is None
+
+
+@pytest.mark.parametrize("path", ["verify", "settle", "check"])
+def test_optional_message_does_not_decide_submission(path: str) -> None:
+    shape = {"isValid": False} if path == "verify" else {"success": False}
+    answer = 200, {**shape, "error": CODE, "message": {}}, {}
+    steps: list[Step] = [httpx.ReadTimeout] if path == "check" else []
+    client, _ = _facilitator(*steps, answer, verify=answer)
+    payload = client.extract_payload(x_payment())
+    if path == "verify":
+        _assert_unconfirmed(_raised(lambda: client.verify_payment(payload, PRICE)))
+    else:
+        _assert_unconfirmed(_raised(lambda: client.settle_payment(payload, PRICE)))
+
+
+@pytest.mark.parametrize("field", ["error", "reason"])
+def test_public_reconciliation_fields(field: str) -> None:
+    answer = 409, {field: "internal", "errorReason": CODE, "transaction": "0x2345",
+                   "paymentId": "payment-1", "operatorId": "internal"}, {}
+    client, _ = _facilitator(httpx.ReadTimeout, answer)
+    payload = client.extract_payload(x_payment())
+    verdict = payment_failure_verdict(_raised(lambda: client.settle_payment(payload, PRICE)))
+    assert verdict.body and verdict.body["reason"] == CODE
+    assert verdict.body["transaction"] == "0x2345"
+    assert verdict.body["paymentId"] == "payment-1"
+    assert "internal" not in json.dumps(verdict.body)
+
+
+@pytest.mark.parametrize("rich_first", [False, True])
+@pytest.mark.parametrize("shape", [
+    (409, {"error": CODE}), (200, {"success": False, "errorReason": CODE}),
+    (200, {"isValid": False, "invalidReason": CODE}),
+])
+def test_reconciliation_across_attempts(rich_first: bool, shape: tuple[int, dict[str, Any]]) -> None:
+    receipt = _receipt("pending", None, None)
+    rich = shape[0], {**shape[1], "transaction": "0X1234", "paymentId": "p1", "receipt": receipt}, {}
+    pair = [rich, _http(409)] if rich_first else [_http(503), rich]
+    for raising in (True, False):
+        client, _ = _facilitator(httpx.ReadTimeout, *pair)
+        payload = client.extract_payload(x_payment())
+        if raising:
+            exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=True))
+            verdict = payment_failure_verdict(exc)
+            assert verdict.transaction == "0X1234" and verdict.payment_id == "p1"
+            assert verdict.headers and "PAYMENT-RESPONSE" in verdict.headers
+            assert exc.receipt.status == "pending"
+        else:
+            result = client.try_settle_payment(payload, PRICE, retry=True)
+            assert result["tx_hash"] == "0X1234" and result["payment_id"] == "p1"
+            assert result["safe_to_retry"] is False
+
+@pytest.mark.parametrize("code,status", _CONFLICTS)
+def test_admission_resolves_the_verdict(code: str, status: int) -> None:
+    answer = 200, {"isValid": False, "invalidReason": code, "code": CODE}, {}
+    client, _ = _facilitator(_http(503), answer, verify=answer)
+    payload = client.extract_payload(x_payment())
+    for call in (lambda: client.verify_payment(payload, PRICE),
+                 lambda: client.settle_payment(payload, PRICE, retry=True)):
+        exc = _raised(call)
+        verdict = payment_failure_verdict(exc)
+        assert verdict.error_code == code
+        result = client_module._undelivered_response(exc)
+        assert result is not None and result[0] == status
+
+
+def test_reconciliation_across_partial_reports() -> None:
+    receipt = _receipt("pending", None, None)
+    first = 200, {"isValid": False, "code": CODE, "receipt": receipt, "paymentId": "p1"}, {}
+    last = 403, {"error": "denied", "transaction": "0x1234"}, {}
+    client, _ = _facilitator(httpx.ReadTimeout, first, last)
+    payload = client.extract_payload(x_payment())
+    exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=True))
+    verdict = payment_failure_verdict(exc)
+    assert verdict.transaction == "0x1234" and verdict.payment_id == "p1"
+    assert verdict.headers and "PAYMENT-RESPONSE" in verdict.headers
+    assert verdict.body and verdict.body["reason"] == CODE
+    assert verdict.body["details"] == {"reason": CODE}
+
+
+def test_receipt_and_payment_id_without_a_transaction() -> None:
+    pending = 503, {"error": CODE, "receipt": _receipt("pending", None, None), "paymentId": "p1"}, {}
+    client, _ = _facilitator(pending, _http(409))
+    payload = client.extract_payload(x_payment())
+    exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=True))
+    assert isinstance(exc, FacilitatorError) and exc.status_code == 409
+    verdict = payment_failure_verdict(exc)
+    assert verdict.payment_id == "p1" and verdict.body and verdict.body["paymentId"] == "p1"
+    assert verdict.headers and "PAYMENT-RESPONSE" in verdict.headers
+
+
+def test_confirmation_completes_reconciliation() -> None:
+    first = 409, {"error": CODE, "transaction": "0x5678", "paymentId": "p1"}, {}
+    confirmed = 200, {"success": True, "transaction": "0x5678"}, {"Idempotent-Replayed": "true"}
+    client, keys = _facilitator(httpx.ReadTimeout, first, confirmed)
+    payload = client.extract_payload(x_payment())
+    result = client.settle_payment(payload, PRICE, retry=True)
+    assert result.success and result.transaction == "0x5678" and result.idempotent_replayed
+    assert result.idempotency_key and keys == [result.idempotency_key] * 3
+
+
+def test_metadata_validation_requires_an_explicit_refusal() -> None:
+    with pytest.raises(ValueError):
+        client_module._parse_verdict(client_module.SettleResponse, {"success": True, "error": CODE, "message": {}})
+    with pytest.raises(ValueError):
+        client_module._parse_verdict(client_module.SettleResponse, {"success": False, "message": {}})
+
+
+def test_payment_identifier_is_a_string() -> None:
+    answer = 200, {"success": False, "code": CODE, "payment_id": {"id": "internal"}}, {}
+    client, _ = _facilitator(answer)
+    verdict = payment_failure_verdict(_raised(lambda: client.settle_payment(client.extract_payload(x_payment()), PRICE)))
+    assert verdict.payment_id is None and verdict.body and "paymentId" not in verdict.body
+
+
+def test_a_later_settlement_verdict_adds_the_id() -> None:
+    reply = 200, {"success": False, "paymentId": "p2", "errorReason": CODE}, {}
+    client, _ = _facilitator(_http(503), reply)
+    result = client.try_settle_payment(client.extract_payload(x_payment()), PRICE, retry=True)
+    assert result["payment_id"] == "p2" and result["safe_to_retry"] is False
+
+
+@pytest.mark.parametrize("field", ["txHash", "transaction_hash", "transaction"])
+def test_reconciliation_references_are_scalar(field: str) -> None:
+    value = {"operatorId": "internal"}
+    failure = 409, {"error": CODE, field: {"hash": value} if field == "transaction" else value}, {}
+    client, _ = _facilitator(failure)
+    payload = client.extract_payload(x_payment())
+    exc = _raised(lambda: client.settle_payment(payload, PRICE))
+    _assert_unconfirmed(exc)
+    assert "internal" not in json.dumps(payment_failure_verdict(exc).body)
+
+
+def test_a_receipt_complements_a_known_transaction() -> None:
+    first = 200, {"success": False, "transaction": "0x1234", "error": CODE}, {}
+    last = 200, {"success": False, "receipt": _receipt("pending", None, None)}, {}
+    client, _ = _facilitator(httpx.ReadTimeout, first, last)
+    payload = client.extract_payload(x_payment())
+    exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=True))
+    verdict = payment_failure_verdict(exc)
+    assert verdict.transaction == "0x1234" and verdict.headers and "PAYMENT-RESPONSE" in verdict.headers
+
+
+def test_writer_advice_respects_the_authorization_state() -> None:
+    code = "authorization_in_flight"
+    answer = 409, {"error": code, "reason": "holder_unknown", "errorReason": CODE}, {}
+    invalid = 200, {"isValid": False, "invalidReason": code, "error": CODE}, {}
+    client, _ = _facilitator(answer, invalid)
+    payload = client.extract_payload(x_payment())
+    exc = _raised(lambda: client.settle_payment(payload, PRICE))
+    verdict = payment_failure_verdict(exc)
+    assert verdict.body and verdict.body["safeToRetry"] is False
+    result = client.try_settle_payment(payload, PRICE)
+    assert result["error_code"] == code and result["safe_to_retry"] is False
+
+
+@pytest.mark.parametrize("latest", [{"transaction": "0x2222"}, {"paymentId": "p2"}])
+def test_distinct_references_stay_separate(latest: dict[str, str]) -> None:
+    first = 409, {"transaction": "0x1111", "paymentId": "p1", "error": CODE}, {}
+    last = 409, {"error": CODE, **latest}, {}
+    client, _ = _facilitator(httpx.ReadTimeout, first, last)
+    payload = client.extract_payload(x_payment())
+    result = client.try_settle_payment(payload, PRICE, retry=True)
+    assert result["tx_hash"] == latest.get("transaction")
+    assert result["payment_id"] == latest.get("paymentId")
 
 
 # -- the mutations: without its entry, each list reads the code as before ---------

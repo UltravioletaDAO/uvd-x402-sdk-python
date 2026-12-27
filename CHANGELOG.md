@@ -5,7 +5,8 @@
 ## [0.118.1] - 2026-12-26
 
 - **[money] Treat `transaction_already_submitted` as evidence of a possible payment.** A failed verification or settlement carrying this structured code is `unconfirmed`. When this code decides the response, integrations return `409` and direct the buyer to check the payment before signing again. A transaction hash takes precedence when the failure names one.
-- A settlement keeps that evidence across attempts and timeout checks under the same purchase binding. A confirmed success still returns normally. `try_settle_payment` reports `safe_to_retry=False` for this submission signal, including its normalized spellings. The opt-in retry loop still follows the transport and HTTP retry policy.
+- Within a settlement the client retains submission evidence, transaction hash, payment ID and receipt when a later failure omits them. A confirmed success resolves the purchase. A receipt-rail conflict takes priority and stops automatic resends. The buyer receives a canonical reason, public reconciliation references when available and the receipt in the payment response headers.
+- `try_settle_payment` reports `safe_to_retry=False` for a structured submission signal, including normalized spellings and the facilitator's reference suffix. The opt-in retry loop follows the transport and HTTP retry policy.
 - Offline coverage in `tests/test_transaction_already_submitted.py` and the integration matrix in `tests/test_payment_failure_verdict.py`.
 
 ## [0.118.0] - 2026-12-25
