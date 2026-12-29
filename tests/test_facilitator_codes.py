@@ -5,9 +5,10 @@ import json
 from decimal import Decimal
 from typing import Any
 
+import httpx
 import pytest
 
-from tests.test_settle_extras import Facilitator, client_for, evm_payload
+from tests.test_settle_extras import Facilitator, client_for, evm_payload, recorded, with_body
 from uvd_x402_sdk.client import (
     PAYMENT_REJECTED,
     PAYMENT_TRANSIENT,
@@ -134,9 +135,8 @@ def test_code_boundaries(value: str) -> None:
     assert spent_nonce_evidence(exc) is None
 
 
-def test_escrow_code(monkeypatch: pytest.MonkeyPatch) -> None:
-    import httpx
-
+def _escrow() -> tuple[Any, Any]:
+    """An escrow client that signs nothing, and a payment to ask it about."""
     pytest.importorskip("web3")
     from tests.test_settle_error_never_empty import _pi
     from uvd_x402_sdk.advanced_escrow import AdvancedEscrowClient
@@ -146,12 +146,16 @@ def test_escrow_code(monkeypatch: pytest.MonkeyPatch) -> None:
     client.payer = "0x" + "11" * 20
     client.facilitator_url = "https://facilitator.invalid"
     client.contracts = dict.fromkeys(["token_collector", "escrow", "operator", "usdc"], client.payer)
+    return client, _pi()
+
+
+def test_escrow_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    client, info = _escrow()
     monkeypatch.setattr(client, "_compute_nonce", lambda info: "nonce")
     monkeypatch.setattr(client, "_sign_erc3009", lambda auth: "signature")
     body = {"success": False, "errorReason": 42, "error": CODE + REF}
     response = httpx.Response(400, json=body)
     monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: response)
-    info = _pi()
     assert client.authorize(info).error == CODE + REF
     assert client.release_via_facilitator(info).error == CODE + REF
     with pytest.raises(RuntimeError, match=CODE):
@@ -514,3 +518,117 @@ def test_verdict_field_type(field: str) -> None:
         client.verify_payment(evm_payload(), Decimal("0.01"))
     assert caught.value.error_reason is None
     assert payment_failure_verdict(caught.value).kind == PAYMENT_REJECTED
+
+
+STATE = {"capturableAmount": "10000", "refundableAmount": "0", "hasCollectedPayment": True}
+
+
+@pytest.mark.parametrize("body", [
+    {"success": False}, {"success": False, "error": None}, {"success": False, "errorReason": 42},
+    {"success": False, "error": {"message": "unavailable"}}, {"success": False, "error": " "},
+    {"success": False, **STATE}, {"success": "false"}, {"success": 0},
+    {"error": {"message": "unavailable"}, **STATE}, {"errorReason": 42, **STATE},
+], ids=repr)
+def test_escrow_state_refused_without_a_code(monkeypatch: pytest.MonkeyPatch, body: Any) -> None:
+    client, info = _escrow()
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json=body))
+    with pytest.raises(RuntimeError, match=r"no error code \(HTTP 200, body keys: ") as caught:
+        client.query_escrow_state(info)
+    assert all(key in str(caught.value) for key in body)
+
+
+@pytest.mark.parametrize("extra", [
+    {}, {"error": None}, {"errorReason": None}, {"error": ""}, {"success": None}, {"success": True},
+], ids=repr)
+def test_escrow_state_is_returned_as_sent(monkeypatch: pytest.MonkeyPatch, extra: Any) -> None:
+    client, info = _escrow()
+    body = {**STATE, **extra}
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json=body))
+    assert client.query_escrow_state(info) == body
+
+
+# -- the writer's reason --------------------------------------------------------
+
+
+def _settle_with_retries(
+    monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any]
+) -> tuple[FacilitatorError, int]:
+    monkeypatch.setattr("uvd_x402_sdk.client.time.sleep", lambda seconds: None)
+    facilitator = Facilitator(answer, answer, answer)
+    with pytest.raises(FacilitatorError) as caught:
+        client_for(facilitator).settle_payment(evm_payload(), Decimal("0.01"), retry=True)
+    return caught.value, len(facilitator.requests)
+
+
+@pytest.mark.parametrize("reason", [
+    "forward_unconfirmed", "forward_unconfirmed" + REF, " FORWARD_UNCONFIRMED ",
+])
+def test_a_write_its_holder_received_is_not_sent_again(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Derived: the recorded answer without its ``retryable: false``."""
+    answer = with_body("forward_unconfirmed", retryable=None, reason=reason)
+    exc, posts = _settle_with_retries(monkeypatch, answer)
+    assert posts == 1
+    assert exc.retryable is False and exc.safe_to_retry is False
+    assert is_transient_error(exc) is False
+    assert is_transient_error(exc, anti_double_settle=False) is False
+    verdict = payment_failure_verdict(exc)
+    assert verdict.kind == PAYMENT_UNCONFIRMED and not verdict.may_ask_new_payment
+
+
+def test_the_recorded_forward_unconfirmed_is_sent_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    answer = recorded("forward_unconfirmed")
+    exc, posts = _settle_with_retries(monkeypatch, answer)
+    assert posts == 1
+    assert exc.retryable is False and exc.safe_to_retry is False
+    # The diagnostic is still the facilitator's `error`, not its `reason`.
+    assert exc.error_code == json.loads(answer["body"])["error"]
+    assert exc.reason == "forward_unconfirmed"
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED
+
+
+@pytest.mark.parametrize("reason", ["forward_failed", "forward_failed" + REF])
+def test_a_hop_that_failed_is_sent_again(monkeypatch: pytest.MonkeyPatch, reason: str) -> None:
+    """Ambiguous for the caller, and its answer still asks for the resend."""
+    exc, posts = _settle_with_retries(monkeypatch, with_body("forward_failed", reason=reason))
+    assert posts == 3
+    assert exc.retryable is True and exc.safe_to_retry is False
+    assert payment_failure_verdict(exc).kind == PAYMENT_TRANSIENT
+
+
+@pytest.mark.parametrize("reason", [
+    "forward_unconfirmed_extra", "0xforward_unconfirmed", "forward_unconfirmed (ref: open",
+    "", " ", 42, None, ["forward_unconfirmed"], {"reason": "forward_unconfirmed"},
+], ids=repr)
+def test_an_unknown_writer_reason_keeps_the_status_verdict(
+    monkeypatch: pytest.MonkeyPatch, reason: Any
+) -> None:
+    answer = {"status": 502, "body": json.dumps({"error": "text", "reason": reason})}
+    exc, posts = _settle_with_retries(monkeypatch, answer)
+    assert posts == 3
+    assert exc.retryable is True and exc.safe_to_retry is None
+
+
+def test_only_the_exact_reason_says_nothing_was_sent() -> None:
+    """The reference is dropped to veto a resend, never to call one safe."""
+    def said(reason: str) -> bool | None:
+        return FacilitatorError("x", 503, json.dumps({"reason": reason})).safe_to_retry
+
+    assert said("holder_unknown") is True
+    assert said("holder_unknown" + REF) is None
+
+
+def test_the_raisers_reason_reaches_every_verdict() -> None:
+    exc = FacilitatorError("x", 502, reason="forward_unconfirmed" + REF, operation="verify")
+    assert exc.retryable is False and exc.safe_to_retry is False
+    assert is_transient_error(exc, anti_double_settle=False) is False
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED
+
+
+def test_the_bodys_reason_is_read_when_the_raiser_gave_none() -> None:
+    body = json.dumps({"reason": "forward_unconfirmed" + REF})
+    exc = FacilitatorError("x", 502, body, operation="verify")
+    assert exc.reason is None and exc.retryable is False
+    assert is_transient_error(exc, anti_double_settle=False) is False
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED

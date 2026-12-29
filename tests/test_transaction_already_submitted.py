@@ -30,7 +30,6 @@ from tests.test_integrations_replay import PRICE
 from tests.test_integrations_undelivered import VERIFIED, Answer, scripted  # noqa: F401
 from uvd_x402_sdk import (
     PAYMENT_REJECTED,
-    PAYMENT_TRANSIENT,
     PAYMENT_UNCONFIRMED,
     X402Client,
     payment_failure_verdict,
@@ -229,27 +228,19 @@ def test_the_retry_that_meets_it_does_not_turn_the_payment_into_a_rejection(firs
     assert len(keys) == 2 and keys[0] is not None and len(set(keys)) == 1
 
 
-def test_a_timeout_whose_check_meets_it_never_asks_for_a_new_payment() -> None:
-    """The resend after a timeout reads only a success or a payment in flight,
-    so the timeout stands: the same payment later, not another one."""
-    client, keys = _facilitator(httpx.ReadTimeout, _not_settled(CODE))
-    payload = client.extract_payload(x_payment())
-
-    exc = _raised(lambda: client.settle_payment(payload, PRICE))
-
-    assert isinstance(exc, X402TimeoutError) and len(keys) == 2
-    verdict = payment_failure_verdict(exc)
-    assert verdict.kind == PAYMENT_TRANSIENT and not verdict.may_ask_new_payment
-
-
-def test_a_timeout_then_a_retry_that_meets_it_is_unconfirmed() -> None:
+@pytest.mark.parametrize("retry", [False, True], ids=["retry=False", "retry=True"])
+def test_a_timeout_whose_resend_meets_it_is_unconfirmed(retry: bool) -> None:
+    """The resend reads it as the settle does (``tests/test_settle_recovery.py``
+    has the matrix): the code and its verdict, and nothing else is sent."""
     again = _not_settled(CODE)
     client, keys = _facilitator(httpx.ReadTimeout, again, again)
     payload = client.extract_payload(x_payment())
 
-    _assert_unconfirmed(_raised(lambda: client.settle_payment(payload, PRICE, retry=True)))
+    exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=retry))
 
-    assert len(keys) == 3 and len(set(keys)) == 1
+    _assert_unconfirmed(exc)
+    assert isinstance(exc, PaymentSettlementError) and exc.error_reason == CODE
+    assert len(keys) == 2 and keys[0] is not None and len(set(keys)) == 1
 
 
 @pytest.mark.parametrize("code, attempts", [("receipt_pending (ref: example)", 2), ("future_token", 3)])

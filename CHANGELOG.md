@@ -5,6 +5,9 @@
 ## [0.118.2] - 2026-12-29
 
 - The settle code is read from every field and form the facilitator uses.
+- The answer to a settle's resend after a timeout is read as a direct settle's. A refusal that names no payment still ends in `TimeoutError`.
+- A `5xx` with `reason: forward_unconfirmed` reads `retryable` false with or without `retryable: false` in the body. `forward_failed` is unchanged.
+- `query_escrow_state()` raises `RuntimeError` for a `200` that reports a refusal without a code.
 
 ## [0.118.1] - 2026-12-26
 

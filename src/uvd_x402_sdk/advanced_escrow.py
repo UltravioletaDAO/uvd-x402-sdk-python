@@ -1413,6 +1413,16 @@ class AdvancedEscrowClient:
             raise RuntimeError(f"Escrow state query failed: {detail}")
         if not isinstance(result, dict):
             raise TypeError("Escrow state response must be a JSON object")
+        # A state has no `success` and no error. A null one is an absent field.
+        if (
+            result.get("success") not in (None, True)
+            or result.get("error")
+            or result.get("errorReason")
+        ):
+            raise RuntimeError(
+                f"Escrow state query failed: refused with no error code "
+                f"(HTTP {response.status_code}, body keys: {sorted(result)})"
+            )
 
         return result
 

@@ -59,6 +59,7 @@ from uvd_x402_sdk.exceptions import (
     _facilitator_code,
     _may_have_sent,
     _normalised_code,
+    _write_was_received,
     body_tx_hash,
     parse_facilitator_error_body,
     parse_retry_after,
@@ -601,12 +602,13 @@ def is_transient_error(exc: Exception, *, anti_double_settle: bool = True) -> bo
             return _payment_token(exc).lower() not in _UNCONFIRMED_SETTLE_CODES
         if exc.status_code >= 500:
             if not anti_double_settle:
-                # Disable the hash signal alone, keeping the flag and code.
+                # Disable the hash signal alone, keeping the flag, code and reason.
                 return FacilitatorError._retryable_verdict(
                     exc.status_code,
                     {
                         "retryable": parse_facilitator_error_body(exc.response_body)["retryable"],
                         "error_code": exc.error_code,
+                        "reason": _writer_reason(exc),
                     },
                 )
             return exc.retryable
@@ -772,12 +774,38 @@ def _payment_token(exc: BaseException) -> str:
     return ""
 
 
+def _writer_reason(exc: FacilitatorError) -> Optional[str]:
+    """The ``reason`` ``exc`` was judged on: the raiser's, else the body's."""
+    body_reason: Optional[str] = parse_facilitator_error_body(exc.response_body)["reason"]
+    return exc.reason if exc.reason is not None else body_reason
+
+
 def _reported_settlement_activity(exc: X402Error) -> bool:
     """A verdict or HTTP error can report an earlier send or admission."""
-    if isinstance(exc, FacilitatorError) and (exc.status_code or 0) < 400:
-        return False
+    if isinstance(exc, FacilitatorError):
+        if (exc.status_code or 0) < 400:
+            return False
+        if _write_was_received(_writer_reason(exc)):
+            return True
     token = _payment_token(exc).lower()
     return token in _UNCONFIRMED_SETTLE_CODES or token == SETTLEMENT_IN_PROGRESS
+
+
+def _names_a_payment(exc: X402Error) -> bool:
+    """The failure itself names a payment that may be in: a transaction, an
+    authorization already used or admitted, a send without a verdict, a receipt
+    without an outcome.
+
+    Not what :func:`_failure_answer` infers from a status or from a bare
+    ``retryable: false``: on the resend after a timeout those say nothing about
+    the settle that timed out.
+    """
+    return (
+        _broadcast_transaction(exc) is not None
+        or spent_nonce_evidence(exc) is not None
+        or _reported_settlement_activity(exc)
+        or _receipt_undecided(exc)
+    )
 
 
 def admitted_authorization_code(exc: Exception) -> Optional[str]:
@@ -2637,41 +2665,8 @@ class X402Client:
                     binding.may_have_admitted = True
                 raise refusal
 
-            data = response.json()
-            if isinstance(data, dict) and "success" not in data and data.get("isValid") is False:
-                # x402-rs answers a settle whose re-validation fails in the
-                # shape of a verify (`200 {"isValid": false, "invalidReason"}`):
-                # a rejection, raised as one instead of failing to parse.
-                data["invalidReason"] = _facilitator_code(data, "invalidReason")
-                rejected = VerifyResponse(**data)
-                raise PaymentSettlementError(
-                    message=f"Payment settlement failed: {rejected.invalidReason}",
-                    network=payload.network,
-                    reason=rejected.invalidReason or rejected.message,
-                    receipt=rejected.receipt,
-                    status_code=response.status_code,
-                    error_reason=rejected.invalidReason,
-                    response_body=_response_text(response),
-                )
-            if isinstance(data, dict) and data.get("success") is not True:
-                data["errorReason"] = _facilitator_code(data, "errorReason")
-            settle_response = SettleResponse(**data)
-            settle_response.idempotent_replayed = _response_replayed(response)
+            settle_response = self._read_settle_answer(response, payload.network)
             settle_response.idempotency_key = binding.key
-
-            if not settle_response.success:
-                raise PaymentSettlementError(
-                    message=f"Payment settlement failed: {settle_response.message}",
-                    network=payload.network,
-                    # A failed settle that names a transaction was mined and
-                    # reverted: the hash is where the buyer looks.
-                    tx_hash=_extract_tx_hash_from_body(data),
-                    reason=settle_response.errorReason or settle_response.message,
-                    receipt=settle_response.receipt,
-                    status_code=response.status_code,
-                    error_reason=settle_response.errorReason,
-                    response_body=_response_text(response),
-                )
 
             binding.refuse_foreign_replay(response, settle_response.receipt, payload.network)
             tx_hash = settle_response.get_transaction_hash()
@@ -2689,7 +2684,8 @@ class X402Client:
             )
             binding.may_have_admitted = True
             fallback = self._check_settle_fallback(
-                settle_request, settle_timeout, facilitator_url, headers=headers
+                settle_request, settle_timeout, facilitator_url, headers=headers,
+                network=payload.network,
             )
             if fallback:
                 fallback.idempotency_key = binding.key
@@ -2699,12 +2695,60 @@ class X402Client:
             binding.may_have_admitted = True
             raise FacilitatorError(message=f"Facilitator request failed: {e}", operation="settle")
 
+    @staticmethod
+    def _read_settle_answer(response: Any, network: Optional[str]) -> SettleResponse:
+        """The ``200`` of a ``/settle``: the settle, or its refusal raised.
+
+        One reader for the settle and for its resend after a timeout, so the
+        same body cannot mean two things.
+
+        Raises:
+            PaymentSettlementError: ``success: false``, or a failed
+                re-validation (``isValid: false``).
+        """
+        data = response.json()
+        if isinstance(data, dict) and "success" not in data and data.get("isValid") is False:
+            # x402-rs answers a settle whose re-validation fails in the
+            # shape of a verify (`200 {"isValid": false, "invalidReason"}`):
+            # a rejection, raised as one instead of failing to parse.
+            data["invalidReason"] = _facilitator_code(data, "invalidReason")
+            rejected = VerifyResponse(**data)
+            raise PaymentSettlementError(
+                message=f"Payment settlement failed: {rejected.invalidReason}",
+                network=network,
+                reason=rejected.invalidReason or rejected.message,
+                receipt=rejected.receipt,
+                status_code=response.status_code,
+                error_reason=rejected.invalidReason,
+                response_body=_response_text(response),
+            )
+        if isinstance(data, dict) and data.get("success") is not True:
+            data["errorReason"] = _facilitator_code(data, "errorReason")
+        settle_response = SettleResponse(**data)
+        settle_response.idempotent_replayed = _response_replayed(response)
+
+        if not settle_response.success:
+            raise PaymentSettlementError(
+                message=f"Payment settlement failed: {settle_response.message}",
+                network=network,
+                # A failed settle that names a transaction was mined and
+                # reverted: the hash is where the buyer looks.
+                tx_hash=_extract_tx_hash_from_body(data),
+                reason=settle_response.errorReason or settle_response.message,
+                receipt=settle_response.receipt,
+                status_code=response.status_code,
+                error_reason=settle_response.errorReason,
+                response_body=_response_text(response),
+            )
+        return settle_response
+
     def _check_settle_fallback(
         self,
         settle_request: Dict[str, Any],
         settle_timeout: float,
         facilitator_url: Optional[str] = None,
         headers: Optional[Dict[str, str]] = None,
+        network: Optional[str] = None,
     ) -> Optional[SettleResponse]:
         """
         Check on-chain state after a settle timeout.
@@ -2723,6 +2767,7 @@ class X402Client:
                 or receipt (``200`` with ``Idempotent-Replayed: true``) instead
                 of executing, and on a network with receipts it is the only
                 resend that gets that answer back.
+            network: The payment's network, for the refusal this raises.
 
         A ``202 settlement_in_progress`` under the same binding means the
         timed-out settle was admitted and is still in flight: the fallback asks
@@ -2730,7 +2775,10 @@ class X402Client:
         ``SETTLE_IN_FLIGHT_POLL_SECONDS``, pausing as the facilitator says.
 
         Returns:
-            SettleResponse if payment was confirmed on-chain, None otherwise.
+            SettleResponse if payment was confirmed on-chain, None otherwise:
+            no readable answer, or a refusal that names no payment. Such a
+            refusal is of the RESEND and does not say what became of the settle
+            that timed out, so the timeout stands (transient), never a ``402``.
 
         Raises:
             FacilitatorError: The ``202 settlement_in_progress`` itself when the
@@ -2752,8 +2800,15 @@ class X402Client:
                 ``settlement.id`` with the seller's own records first. Never a
                 402 either, and not a timeout: resending the same request
                 without a binding never gets the success back.
-            FacilitatorError: A final 5xx on the resend, preserving the
-                facilitator's evidence for reconciliation.
+            FacilitatorError: An HTTP error that is not transient and names a
+                payment that may be in: a transaction, a recognized code, a
+                receipt without an outcome, or the writer's
+                ``forward_unconfirmed``. An unknown code does not, with or
+                without ``retryable: false``.
+            PaymentSettlementError: A ``200`` that is not a success, read as the
+                settle's own ``200`` is, when its verdict is not a rejection
+                (``transaction_already_submitted``, a transaction). One that is
+                only transient does not replace a ``202`` already received.
         """
         url = facilitator_url or self.config.facilitator_url
         sent_headers = headers or self._facilitator_headers(
@@ -2773,16 +2828,13 @@ class X402Client:
                 )
                 refuse_redirect(response, "settle")
                 if response.status_code == 200:
-                    settle_response = SettleResponse(**response.json())
-                    if settle_response.success:
-                        settle_response.idempotent_replayed = _response_replayed(response)
-                        tx_hash = settle_response.get_transaction_hash()
-                        logger.info(
-                            f"Fallback confirmed payment on-chain! "
-                            f"TX: {tx_hash}, Payer: {settle_response.payer}"
-                        )
-                        return settle_response
-                    break
+                    settle_response = self._read_settle_answer(response, network)
+                    tx_hash = settle_response.get_transaction_hash()
+                    logger.info(
+                        f"Fallback confirmed payment on-chain! "
+                        f"TX: {tx_hash}, Payer: {settle_response.payer}"
+                    )
+                    return settle_response
                 refusal = FacilitatorError(
                     message=(
                         f"Facilitator settle failed with status {response.status_code} "
@@ -2794,6 +2846,14 @@ class X402Client:
                     retry_after=_response_retry_after(response),
                     operation="settle",
                 )
+            except PaymentSettlementError as refused:
+                kind = payment_failure_verdict(refused, settle_attempted=True).kind
+                if kind == PAYMENT_UNCONFIRMED or (
+                    kind == PAYMENT_TRANSIENT and in_flight is None
+                ):
+                    raise
+                logger.warning(f"Fallback check: the resend was refused: {refused}")
+                break
             except Exception as e:
                 logger.warning(f"Fallback check failed: {e}")
                 break
@@ -2806,7 +2866,7 @@ class X402Client:
                     refusal.error_code,
                 )
                 raise refusal
-            if response.status_code >= 500 and not refusal.retryable:
+            if not is_transient_error(refusal) and _names_a_payment(refusal):
                 raise refusal
             if not (refusal.status_code == 202 and refusal.retryable):
                 break

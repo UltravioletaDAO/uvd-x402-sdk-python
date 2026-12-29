@@ -290,6 +290,17 @@ WRITE_NOT_ATTEMPTED_REASONS = frozenset(
 #: produced five duplicate agents.
 WRITE_AMBIGUOUS_REASONS = frozenset({"forward_failed", "forward_unconfirmed"})
 
+
+def _write_was_received(reason: Any) -> bool:
+    """``forward_unconfirmed``: the lease holder has the write, so nothing
+    re-sends it on its own, whether or not the body adds ``retryable: false``.
+
+    ``forward_failed`` is not this: ambiguous for the caller, and its ``503`` +
+    ``Retry-After`` still invites the resend.
+    """
+    return _code_token(reason).lower() == "forward_unconfirmed"
+
+
 #: What the facilitator's receipt rail answers (x402-rs 2.39.0,
 #: ``docs/facilitator-receipts.md``, "Replays of an admitted authorization") when
 #: an authorization it already admitted comes back WITHOUT the purchase binding
@@ -697,7 +708,7 @@ class FacilitatorError(X402Error):
             or fields.get("transaction") is not None
             or getattr(receipt, "status", None) in ("pending", "unknown")
             or _may_have_sent(token)
-            or reason in WRITE_AMBIGUOUS_REASONS
+            or _code_token(reason).lower() in WRITE_AMBIGUOUS_REASONS
         ):
             return False
         if status_code is None or status_code < 500:
@@ -722,8 +733,9 @@ class FacilitatorError(X402Error):
            called**. A hash in a FAILURE body means the facilitator got as far
            as BROADCASTING, so re-sending risks a double-settle. This is the
            general form of the rule and covers codes that do not exist yet;
-        3. a 5xx with a recognized code for a possible broadcast or admission.
-           This covers older responses with neither a hash nor a retry flag.
+        3. a 5xx with a recognized code for a possible broadcast or admission,
+           or with the writer's ``reason`` for a write its holder received. This
+           covers responses with neither a hash nor a retry flag.
 
         Two answers below 500 are transient by name: ``202
         settlement_in_progress``, the receipt rail's answer to a resend that
@@ -749,7 +761,9 @@ class FacilitatorError(X402Error):
             return False
         if fields.get("transaction") is not None:
             return False
-        if status_code is not None and status_code >= 500 and _may_have_sent(token):
+        if status_code is not None and status_code >= 500 and (
+            _may_have_sent(token) or _write_was_received(fields.get("reason"))
+        ):
             return False
         return True
 
@@ -764,6 +778,8 @@ class FacilitatorError(X402Error):
         operation: Optional[str] = None,
     ) -> None:
         fields = parse_facilitator_error_body(response_body)
+        if reason is not None:
+            fields["reason"] = reason
         retryable = self._retryable_verdict(status_code, fields)
         details: Dict[str, Any] = {
             "statusCode": status_code,
