@@ -1645,7 +1645,7 @@ What the facilitator does with the key:
   that may be in (a recognized code such as `transaction_already_submitted`, a `transaction`, the
   writer's `forward_unconfirmed`), the call raises it. A refusal that names none, an unknown code
   included, leaves the timeout: the same `X-PAYMENT` later. With `retry=True` the same holds for a
-  refusal that follows any attempt without a verdict.
+  refusal that follows any attempt without a verdict, unless its receipt says `rejected`.
 - **What it does not catch:** a buyer who signs a *new* authorization for the same purchase. That is
   another payment.
 

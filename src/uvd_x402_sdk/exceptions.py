@@ -31,6 +31,10 @@ def _bounded_body(body: Optional[str]) -> Optional[str]:
 class X402Error(Exception):
     """Base exception for all x402 SDK errors."""
 
+    #: The facilitator refused with a reason that is not text. Set by the reader
+    #: of the answer, which has the whole body: ``response_body`` is cut.
+    _reason_unreadable: bool = False
+
     def __init__(
         self,
         message: str,

@@ -375,6 +375,20 @@ def test_a_refusal_after_a_write_that_was_not_attempted_is_a_rejection() -> None
     assert payment_failure_verdict(exc).kind == PAYMENT_REJECTED and one_key(keys, 2)
 
 
+@pytest.mark.parametrize("name", list(WITHOUT_A_VERDICT))
+def test_a_rejected_receipt_replaces_an_attempt_without_a_verdict(name: str) -> None:
+    """Under the binding of both attempts, it is how the payment ended."""
+    body = {"success": False, "receipt": _receipt("rejected", None, None)}
+    refusal: Answer = (200, body, {"Idempotent-Replayed": "true"})
+    client, keys = _facilitator(WITHOUT_A_VERDICT[name][0], refusal, refusal)
+
+    exc = settle(client, retry=True)
+
+    assert isinstance(exc, PaymentSettlementError) and exc.receipt.status == "rejected"
+    assert payment_failure_verdict(exc).kind == PAYMENT_REJECTED
+    assert one_key(keys, 3 if name == "timeout" else 2)
+
+
 def test_a_code_to_reconcile_replaces_an_attempt_without_a_verdict() -> None:
     client, keys = _facilitator(httpx.ReadError, ok({"success": False, "errorReason": CODE}))
 
@@ -387,11 +401,15 @@ def test_a_code_to_reconcile_replaces_an_attempt_without_a_verdict() -> None:
 # -- a reason that is not text --------------------------------------------------
 
 
-@pytest.mark.parametrize("reason", [{"code": CODE}, [CODE], 42, True, {"code": "future"}], ids=repr)
-@pytest.mark.parametrize("field", ["errorReason", "invalidReason", "error"])
-def test_a_reason_that_is_not_text_is_not_a_rejection(field: str, reason: Any) -> None:
+@pytest.mark.parametrize("reason", [{"code": CODE}, [CODE], 42, True, 0, False, [], {}], ids=repr)
+@pytest.mark.parametrize("field", ["errorReason", "invalidReason"])
+@pytest.mark.parametrize("padding", ["", "x" * 5000], ids=["whole", "cut"])
+def test_a_reason_that_is_not_text_is_not_a_rejection(
+    field: str, reason: Any, padding: str
+) -> None:
+    """Read from the whole body, not from the part the exception keeps."""
     body = {"isValid": False} if field == "invalidReason" else {"success": False}
-    client, keys = _facilitator(ok({**body, field: reason}))
+    client, keys = _facilitator(ok({**body, field: reason, "message": padding}))
 
     exc = settle(client, retry=False)
 
@@ -400,7 +418,15 @@ def test_a_reason_that_is_not_text_is_not_a_rejection(field: str, reason: Any) -
     assert verdict.kind == PAYMENT_UNCONFIRMED and not verdict.may_ask_new_payment
 
 
-@pytest.mark.parametrize("reason", [None, "", " ", 0, False, [], {}], ids=repr)
-def test_a_reason_that_holds_nothing_is_an_absent_one(reason: Any) -> None:
-    client, _ = _facilitator(ok({"success": False, "error": reason}))
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"errorReason": None}, {"errorReason": ""}, {"errorReason": " "},
+        {"error": {"message": "insufficient funds"}}, {"errorReason": None, "error": 42},
+        {"errorReason": 42, "error": "insufficient_funds"},
+    ],
+    ids=repr,
+)
+def test_an_absent_reason_or_a_code_next_to_it_is_a_rejection(fields: dict[str, Any]) -> None:
+    client, _ = _facilitator(ok({"success": False, **fields}))
     assert payment_failure_verdict(settle(client, retry=False)).kind == PAYMENT_REJECTED

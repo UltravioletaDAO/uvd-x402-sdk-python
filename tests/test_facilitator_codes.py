@@ -517,7 +517,10 @@ def test_verdict_field_type(field: str) -> None:
     with pytest.raises(PaymentVerificationError) as caught:
         client.verify_payment(evm_payload(), Decimal("0.01"))
     assert caught.value.error_reason is None
-    assert payment_failure_verdict(caught.value).kind == PAYMENT_REJECTED
+    # Only `invalidReason` is the reason of a verify: there, it is unreadable.
+    kind = PAYMENT_UNCONFIRMED if field == "invalidReason" else PAYMENT_REJECTED
+    assert payment_failure_verdict(caught.value).kind == kind
+    assert payment_failure_verdict(caught.value, settle_attempted=False).kind == kind
 
 
 @pytest.mark.parametrize("reason", [42, {"message": "unavailable"}, ["unavailable"]], ids=repr)

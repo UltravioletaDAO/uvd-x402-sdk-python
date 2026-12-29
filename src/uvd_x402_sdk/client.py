@@ -810,17 +810,16 @@ def _names_a_payment(exc: X402Error) -> bool:
     )
 
 
-def _unreadable_reason(exc: X402Error) -> bool:
-    """A settle's ``200`` refusal whose reason is there and is not text."""
-    if not isinstance(exc, PaymentSettlementError) or exc.error_reason is not None:
-        return False
-    try:
-        body = json.loads(exc.response_body or "null")
-    except (ValueError, TypeError):
-        return False
-    return isinstance(body, dict) and any(
-        body.get(field) and not isinstance(body[field], str) for field in _CODE_FIELDS
-    )
+def _read_reason(data: dict[str, Any], field: str) -> bool:
+    """Leave in ``data[field]`` the code of a ``200`` refusal, or ``None``.
+
+    Returns whether the reason is unreadable: no code anywhere, and ``field``
+    holds something that is not text. That is not a refusal without a reason,
+    and nothing says that the payment did not move.
+    """
+    raw = data.get(field)
+    data[field] = _facilitator_code(data, field)
+    return data[field] is None and raw is not None and not isinstance(raw, str)
 
 
 def admitted_authorization_code(exc: Exception) -> Optional[str]:
@@ -1164,8 +1163,8 @@ def _undelivered_response(exc: X402Error) -> Optional[Tuple[int, Dict[str, Any],
        ``4xx`` from ``/settle`` that is not a refusal of the request
        (:func:`_settle_refused_after_verify`: ``400 contract_call_failed
        (ref)``, ``400 internal_error (ref)``): 500. The TypeScript SDK answers
-       every settle failure it may not retry with 500. So is a ``200`` of
-       ``/settle`` that refuses with a reason that is not text.
+       every settle failure it may not retry with 500. So is a ``200`` whose
+       ``errorReason`` / ``invalidReason`` is not text.
     6. A failure that is none of the above but carries a receipt ``pending``
        or ``unknown`` (a verify or settle verdict, a ``4xx`` of ``/verify``):
        503 + ``Retry-After`` (:func:`transient_503_response`). The facilitator
@@ -1266,7 +1265,7 @@ def _failure_answer(
         (exc.status_code or 0) >= 500 or _settle_refused_after_verify(exc)
     ):
         return PAYMENT_UNCONFIRMED, _may_have_settled_response(exc, None)
-    if _unreadable_reason(exc):
+    if exc._reason_unreadable:
         return PAYMENT_UNCONFIRMED, _may_have_settled_response(exc, None)
     if _receipt_undecided(exc):
         body, headers = transient_503_response(exc)
@@ -2357,13 +2356,14 @@ class X402Client:
                 )
 
             data = response.json()
+            unreadable = False
             if isinstance(data, dict) and data.get("isValid") is not True:
-                data["invalidReason"] = _facilitator_code(data, "invalidReason")
+                unreadable = _read_reason(data, "invalidReason")
             verify_response = VerifyResponse(**data)
             verify_response.idempotency_key = binding.key
 
             if not verify_response.isValid:
-                raise PaymentVerificationError(
+                invalid = PaymentVerificationError(
                     message=f"Payment verification failed: {verify_response.message}",
                     reason=verify_response.invalidReason,
                     errors=verify_response.errors,
@@ -2372,6 +2372,8 @@ class X402Client:
                     error_reason=verify_response.invalidReason,
                     response_body=_response_text(response),
                 )
+                invalid._reason_unreadable = unreadable
+                raise invalid
 
             logger.info(f"Payment verified! Payer: {verify_response.payer}")
             return verify_response
@@ -2496,9 +2498,13 @@ class X402Client:
                 # A refusal of a resend does not say what became of an earlier
                 # attempt that ended without a verdict, and may be its effect.
                 # That attempt stands: the same payment later, not another one.
-                if undecided is not None and payment_failure_verdict(
-                    exc, settle_attempted=True
-                ).may_ask_new_payment:
+                # A `rejected` receipt is the exception: it is how the payment
+                # both attempts carried ended.
+                if (
+                    undecided is not None
+                    and payment_failure_verdict(exc, settle_attempted=True).may_ask_new_payment
+                    and getattr(getattr(exc, "receipt", None), "status", None) != "rejected"
+                ):
                     raise undecided from exc
                 if attempt == SETTLE_RETRY_ATTEMPTS or not _is_retryable_settle_error(exc):
                     raise
@@ -2739,9 +2745,9 @@ class X402Client:
             # x402-rs answers a settle whose re-validation fails in the
             # shape of a verify (`200 {"isValid": false, "invalidReason"}`):
             # a rejection, raised as one instead of failing to parse.
-            data["invalidReason"] = _facilitator_code(data, "invalidReason")
+            unreadable = _read_reason(data, "invalidReason")
             rejected = VerifyResponse(**data)
-            raise PaymentSettlementError(
+            refused = PaymentSettlementError(
                 message=f"Payment settlement failed: {rejected.invalidReason}",
                 network=network,
                 reason=rejected.invalidReason or rejected.message,
@@ -2750,13 +2756,16 @@ class X402Client:
                 error_reason=rejected.invalidReason,
                 response_body=_response_text(response),
             )
+            refused._reason_unreadable = unreadable
+            raise refused
+        unreadable = False
         if isinstance(data, dict) and data.get("success") is not True:
-            data["errorReason"] = _facilitator_code(data, "errorReason")
+            unreadable = _read_reason(data, "errorReason")
         settle_response = SettleResponse(**data)
         settle_response.idempotent_replayed = _response_replayed(response)
 
         if not settle_response.success:
-            raise PaymentSettlementError(
+            refused = PaymentSettlementError(
                 message=f"Payment settlement failed: {settle_response.message}",
                 network=network,
                 # A failed settle that names a transaction was mined and
@@ -2768,6 +2777,8 @@ class X402Client:
                 error_reason=settle_response.errorReason,
                 response_body=_response_text(response),
             )
+            refused._reason_unreadable = unreadable
+            raise refused
         return settle_response
 
     def _check_settle_fallback(
@@ -2877,7 +2888,7 @@ class X402Client:
             except PaymentSettlementError as refused:
                 if _names_a_payment(refused):
                     raise
-                logger.warning(f"Fallback check: the resend was refused: {refused}")
+                logger.warning("Fallback check: the resend was refused (%s)", refused.reason)
                 break
             except Exception as e:
                 logger.warning(f"Fallback check failed: {e}")
