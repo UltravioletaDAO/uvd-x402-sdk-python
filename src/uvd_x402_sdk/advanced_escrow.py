@@ -1029,7 +1029,8 @@ class AdvancedEscrowClient:
                 )
             else:
                 return AuthorizationResult(
-                    success=False, error=_facilitator_code(result, "errorReason")
+                    success=False,
+                    error=_facilitator_code(result, "errorReason") or result.get("errorReason"),
                 )
         except Exception as e:
             return AuthorizationResult(success=False, error=str(e))

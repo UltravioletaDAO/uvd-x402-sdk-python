@@ -9,9 +9,11 @@ becomes a rejection. The timeout stands, and the same payment is presented again
   transaction, the writer's reason) is raised as the direct settle raises it,
   after two POSTs under one key, with ``retry=False`` and with ``retry=True``;
 * one that names none (an unknown code, with or without ``retryable: false``)
-  leaves the timeout, as it always did;
+  or that is only transient leaves the timeout, as it always did;
 * a ``202`` under the binding is polled, and only a success or an answer that
-  names a payment takes its place.
+  names a payment takes its place;
+* with ``retry=True`` the same holds between attempts: a refusal that follows an
+  attempt without a verdict does not replace it.
 
 Offline: an ``httpx.MockTransport`` that raises the timeout and serves the rest.
 """
@@ -89,11 +91,6 @@ NAMED_200: dict[str, tuple[Any, str]] = {
         {"success": False, "errorReason": "receipt_pending" + REF}, PAYMENT_UNCONFIRMED),
     "a transaction": (
         {"success": False, "errorReason": "future_token", "transaction": TX}, PAYMENT_UNCONFIRMED),
-    "in progress": (
-        {"success": False, "error": "settlement_in_progress" + REF}, PAYMENT_TRANSIENT),
-    "in flight": ({"success": False, "error": "authorization_in_flight"}, PAYMENT_TRANSIENT),
-    "a receipt without an outcome": (
-        {"success": False, "receipt": _receipt("pending", None, None)}, PAYMENT_TRANSIENT),
     "wording": (
         {"success": False, "message": "authorization is used or canceled"}, PAYMENT_UNCONFIRMED),
 }
@@ -128,19 +125,43 @@ def test_the_code_of_an_earlier_take_reaches_try_settle(retry: bool) -> None:
     assert one_key(keys, 2)
 
 
+NO_OUTCOME = {"success": False, "receipt": _receipt("pending", None, None)}
+
+
 @pytest.mark.parametrize(
-    "body",
+    "answer",
     [
-        {"success": False, "errorReason": "future_token"},
-        {"success": False, "errorReason": "insufficient_funds"},
-        {"isValid": False, "invalidReason": "invalid_scheme"},
-        {"success": False}, {"success": False, "error": None}, {"success": False, "error": [CODE]},
-        {}, [], None, "text", 0,
+        ok({"success": False, "error": "settlement_in_progress" + REF}),
+        ok({"success": False, "error": "authorization_in_flight"}),
+        ok(NO_OUTCOME),
+        (202, NO_OUTCOME, {}),
     ],
-    ids=repr,
+    ids=["in progress", "in flight", "receipt", "202 receipt"],
+)
+def test_a_transient_answer_leaves_the_timeout_to_the_next_attempt(answer: Answer) -> None:
+    """It says no more than the timeout, and raising it would end ``retry=True``
+    before the attempt that gets the settle back."""
+    client, keys = _facilitator(httpx.ReadTimeout, answer)
+    assert isinstance(settle(client, retry=False), X402TimeoutError) and one_key(keys, 2)
+
+    client, keys = _facilitator(httpx.ReadTimeout, answer, SETTLED)
+    assert client.settle_payment(client.extract_payload(x_payment()), PRICE, retry=True).success
+    assert one_key(keys, 3)
+
+
+REFUSED_200: list[Any] = [
+    {"success": False, "errorReason": "future_token"},
+    {"success": False, "errorReason": "insufficient_funds"},
+    {"isValid": False, "invalidReason": "invalid_scheme"},
+    {"success": False}, {"success": False, "error": None},
+]
+
+
+@pytest.mark.parametrize(
+    "body", [*REFUSED_200, {"success": False, "error": [CODE]}, {}, [], None, "text", 0], ids=repr
 )
 def test_a_200_that_names_no_payment_leaves_the_timeout(body: Any) -> None:
-    """The direct settle reads the first six as a rejection. The resend must not:
+    """The direct settle reads the first five as a rejection. The resend must not:
     the settle that timed out may be the reason it was refused."""
     client, keys = _facilitator(httpx.ReadTimeout, ok(body))
 
@@ -252,6 +273,9 @@ NAMED_HTTP: dict[str, Answer] = {
     "502 a transaction": (502, {"error": "future_token", "transaction": TX}, {}),
     "502 the writer's reason": (
         502, {"error": "text", "reason": "forward_unconfirmed" + REF}, {}),
+    "502 a payment id": (502, {
+        "error": "future_token", "retryable": False, "paymentId": "0x" + "cd" * 8}, {}),
+    "502 wording": (502, {"error": "authorization is used", "retryable": False}, {}),
     "502 a receipt without an outcome": (
         502,
         {"error": "future_token", "retryable": False, "receipt": _receipt("unknown", None, None)},
@@ -293,3 +317,90 @@ def test_an_http_error_that_names_no_payment_leaves_the_timeout(answer: Answer) 
 
     assert isinstance(exc, X402TimeoutError) and one_key(keys, 2)
     assert payment_failure_verdict(exc).kind == PAYMENT_TRANSIENT
+
+
+# -- retry=True: a refusal after an attempt without a verdict --------------------
+
+BLOCKED: Answer = (403, {"error": "Address blocked"}, {})
+WITHOUT_A_VERDICT: dict[str, tuple[Any, type[X402Error], int | None]] = {
+    "timeout": (httpx.ReadTimeout, X402TimeoutError, None),
+    "transport": (httpx.ReadError, FacilitatorError, None),
+    "202": (IN_FLIGHT, FacilitatorError, 202),
+    "502": ((502, {"error": "text"}, {}), FacilitatorError, 502),
+    "502 receipt": (
+        (502, {"error": "text", "receipt": _receipt("unknown", None, None)}, {}),
+        FacilitatorError, 502),
+    "503 forward_failed": (
+        (503, {"error": "text", "reason": "forward_failed"}, {}), FacilitatorError, 503),
+}
+
+
+@pytest.mark.parametrize("refusal", [*map(ok, REFUSED_200), BLOCKED], ids=lambda a: repr(a[1]))
+@pytest.mark.parametrize("name", list(WITHOUT_A_VERDICT))
+def test_a_refusal_does_not_replace_an_attempt_without_a_verdict(
+    name: str, refusal: Answer
+) -> None:
+    """The first attempt may have settled, and the refusal may be its effect."""
+    first, error, status = WITHOUT_A_VERDICT[name]
+    client, keys = _facilitator(first, refusal, refusal)
+
+    exc = settle(client, retry=True)
+
+    assert type(exc) is error and getattr(exc, "status_code", None) == status
+    # A timeout is resent once inside its own attempt.
+    assert one_key(keys, 3 if name == "timeout" else 2)
+    verdict = payment_failure_verdict(exc)
+    assert verdict.kind == PAYMENT_TRANSIENT and not verdict.may_ask_new_payment
+    # What the resend was refused for is still there to read.
+    assert payment_failure_verdict(exc.__cause__).kind == PAYMENT_REJECTED
+
+
+def test_a_refusal_two_attempts_later_does_not_replace_it_either() -> None:
+    """A write that was not attempted settles nothing about the one before it."""
+    not_sent: Answer = (503, {"error": "text", "reason": "holder_unknown"}, {})
+    client, keys = _facilitator(httpx.ReadError, not_sent, ok(REFUSED_200[1]))
+
+    exc = settle(client, retry=True)
+
+    assert payment_failure_verdict(exc).kind == PAYMENT_TRANSIENT and one_key(keys, 3)
+
+
+def test_a_refusal_after_a_write_that_was_not_attempted_is_a_rejection() -> None:
+    not_sent: Answer = (503, {"error": "text", "reason": "holder_unknown"}, {})
+    client, keys = _facilitator(not_sent, ok(REFUSED_200[1]))
+
+    exc = settle(client, retry=True)
+
+    assert isinstance(exc, PaymentSettlementError) and exc.error_reason == "insufficient_funds"
+    assert payment_failure_verdict(exc).kind == PAYMENT_REJECTED and one_key(keys, 2)
+
+
+def test_a_code_to_reconcile_replaces_an_attempt_without_a_verdict() -> None:
+    client, keys = _facilitator(httpx.ReadError, ok({"success": False, "errorReason": CODE}))
+
+    exc = settle(client, retry=True)
+
+    assert isinstance(exc, PaymentSettlementError) and exc.error_reason == CODE
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED and one_key(keys, 2)
+
+
+# -- a reason that is not text --------------------------------------------------
+
+
+@pytest.mark.parametrize("reason", [{"code": CODE}, [CODE], 42, True, {"code": "future"}], ids=repr)
+@pytest.mark.parametrize("field", ["errorReason", "invalidReason", "error"])
+def test_a_reason_that_is_not_text_is_not_a_rejection(field: str, reason: Any) -> None:
+    body = {"isValid": False} if field == "invalidReason" else {"success": False}
+    client, keys = _facilitator(ok({**body, field: reason}))
+
+    exc = settle(client, retry=False)
+
+    assert isinstance(exc, PaymentSettlementError) and one_key(keys, 1)
+    verdict = payment_failure_verdict(exc)
+    assert verdict.kind == PAYMENT_UNCONFIRMED and not verdict.may_ask_new_payment
+
+
+@pytest.mark.parametrize("reason", [None, "", " ", 0, False, [], {}], ids=repr)
+def test_a_reason_that_holds_nothing_is_an_absent_one(reason: Any) -> None:
+    client, _ = _facilitator(ok({"success": False, "error": reason}))
+    assert payment_failure_verdict(settle(client, retry=False)).kind == PAYMENT_REJECTED

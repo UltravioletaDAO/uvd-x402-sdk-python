@@ -792,19 +792,34 @@ def _reported_settlement_activity(exc: X402Error) -> bool:
 
 
 def _names_a_payment(exc: X402Error) -> bool:
-    """The failure itself names a payment that may be in: a transaction, an
-    authorization already used or admitted, a send without a verdict, a receipt
-    without an outcome.
+    """The failure is to be reconciled and itself names what to reconcile: a
+    transaction or a payment id, an authorization already used or admitted, a
+    send without a verdict, a receipt without an outcome.
 
     Not what :func:`_failure_answer` infers from a status or from a bare
     ``retryable: false``: on the resend after a timeout those say nothing about
-    the settle that timed out.
+    the settle that timed out. Nor a failure that is only transient, which says
+    no more than the timeout does.
     """
-    return (
+    return payment_failure_verdict(exc, settle_attempted=True).may_have_moved and (
         _broadcast_transaction(exc) is not None
+        or getattr(exc, "payment_id", None) is not None
         or spent_nonce_evidence(exc) is not None
         or _reported_settlement_activity(exc)
         or _receipt_undecided(exc)
+    )
+
+
+def _unreadable_reason(exc: X402Error) -> bool:
+    """A settle's ``200`` refusal whose reason is there and is not text."""
+    if not isinstance(exc, PaymentSettlementError) or exc.error_reason is not None:
+        return False
+    try:
+        body = json.loads(exc.response_body or "null")
+    except (ValueError, TypeError):
+        return False
+    return isinstance(body, dict) and any(
+        body.get(field) and not isinstance(body[field], str) for field in _CODE_FIELDS
     )
 
 
@@ -1149,7 +1164,8 @@ def _undelivered_response(exc: X402Error) -> Optional[Tuple[int, Dict[str, Any],
        ``4xx`` from ``/settle`` that is not a refusal of the request
        (:func:`_settle_refused_after_verify`: ``400 contract_call_failed
        (ref)``, ``400 internal_error (ref)``): 500. The TypeScript SDK answers
-       every settle failure it may not retry with 500.
+       every settle failure it may not retry with 500. So is a ``200`` of
+       ``/settle`` that refuses with a reason that is not text.
     6. A failure that is none of the above but carries a receipt ``pending``
        or ``unknown`` (a verify or settle verdict, a ``4xx`` of ``/verify``):
        503 + ``Retry-After`` (:func:`transient_503_response`). The facilitator
@@ -1249,6 +1265,8 @@ def _failure_answer(
     if settled and isinstance(exc, FacilitatorError) and (
         (exc.status_code or 0) >= 500 or _settle_refused_after_verify(exc)
     ):
+        return PAYMENT_UNCONFIRMED, _may_have_settled_response(exc, None)
+    if _unreadable_reason(exc):
         return PAYMENT_UNCONFIRMED, _may_have_settled_response(exc, None)
     if _receipt_undecided(exc):
         body, headers = transient_503_response(exc)
@@ -2466,6 +2484,7 @@ class X402Client:
                 token_decimals=token_decimals, binding=binding, extra=extra,
             )
 
+        undecided: Optional[Exception] = None
         for attempt in range(1, SETTLE_RETRY_ATTEMPTS + 1):
             try:
                 return self._settle_once(
@@ -2474,8 +2493,17 @@ class X402Client:
                     token_decimals=token_decimals, binding=binding, extra=extra,
                 )
             except Exception as exc:
+                # A refusal of a resend does not say what became of an earlier
+                # attempt that ended without a verdict, and may be its effect.
+                # That attempt stands: the same payment later, not another one.
+                if undecided is not None and payment_failure_verdict(
+                    exc, settle_attempted=True
+                ).may_ask_new_payment:
+                    raise undecided from exc
                 if attempt == SETTLE_RETRY_ATTEMPTS or not _is_retryable_settle_error(exc):
                     raise
+                if getattr(exc, "safe_to_retry", None) is not True:
+                    undecided = exc
                 # The server's own Retry-After wins when it asks for LONGER
                 # than the exponential schedule. The writer lease sends
                 # `Retry-After: 5` while the local schedule sleeps 1s then 2s,
@@ -2776,9 +2804,10 @@ class X402Client:
 
         Returns:
             SettleResponse if payment was confirmed on-chain, None otherwise:
-            no readable answer, or a refusal that names no payment. Such a
-            refusal is of the RESEND and does not say what became of the settle
-            that timed out, so the timeout stands (transient), never a ``402``.
+            no readable answer, a transient one, or a refusal that names no
+            payment. Such a refusal is of the RESEND and does not say what
+            became of the settle that timed out, so the timeout stands
+            (transient), never a ``402``.
 
         Raises:
             FacilitatorError: The ``202 settlement_in_progress`` itself when the
@@ -2800,15 +2829,14 @@ class X402Client:
                 ``settlement.id`` with the seller's own records first. Never a
                 402 either, and not a timeout: resending the same request
                 without a binding never gets the success back.
-            FacilitatorError: An HTTP error that is not transient and names a
-                payment that may be in: a transaction, a recognized code, a
-                receipt without an outcome, or the writer's
-                ``forward_unconfirmed``. An unknown code does not, with or
-                without ``retryable: false``.
-            PaymentSettlementError: A ``200`` that is not a success, read as the
-                settle's own ``200`` is, when its verdict is not a rejection
-                (``transaction_already_submitted``, a transaction). One that is
-                only transient does not replace a ``202`` already received.
+            FacilitatorError: An HTTP error to reconcile that names what to
+                reconcile (:func:`_names_a_payment`): a transaction, a payment
+                id, a recognized code, a receipt without an outcome, or the
+                writer's ``forward_unconfirmed``. An unknown code does not,
+                with or without ``retryable: false``.
+            PaymentSettlementError: The same of a ``200`` that is not a success,
+                read as the settle's own ``200`` is
+                (``transaction_already_submitted``, a transaction).
         """
         url = facilitator_url or self.config.facilitator_url
         sent_headers = headers or self._facilitator_headers(
@@ -2847,10 +2875,7 @@ class X402Client:
                     operation="settle",
                 )
             except PaymentSettlementError as refused:
-                kind = payment_failure_verdict(refused, settle_attempted=True).kind
-                if kind == PAYMENT_UNCONFIRMED or (
-                    kind == PAYMENT_TRANSIENT and in_flight is None
-                ):
+                if _names_a_payment(refused):
                     raise
                 logger.warning(f"Fallback check: the resend was refused: {refused}")
                 break
@@ -2866,7 +2891,7 @@ class X402Client:
                     refusal.error_code,
                 )
                 raise refusal
-            if not is_transient_error(refusal) and _names_a_payment(refusal):
+            if _names_a_payment(refusal):
                 raise refusal
             if not (refusal.status_code == 202 and refusal.retryable):
                 break
