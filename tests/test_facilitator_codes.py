@@ -520,6 +520,18 @@ def test_verdict_field_type(field: str) -> None:
     assert payment_failure_verdict(caught.value).kind == PAYMENT_REJECTED
 
 
+@pytest.mark.parametrize("reason", [42, {"message": "unavailable"}, ["unavailable"]], ids=repr)
+def test_escrow_authorize_reports_a_reason_that_is_not_text(
+    monkeypatch: pytest.MonkeyPatch, reason: Any
+) -> None:
+    client, info = _escrow()
+    monkeypatch.setattr(client, "_sign_erc3009", lambda *args: "0xab")
+    body = {"success": False, "errorReason": reason}
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(200, json=body))
+    result = client.authorize(info)
+    assert result.success is False and result.error == reason
+
+
 STATE = {"capturableAmount": "10000", "refundableAmount": "0", "hasCollectedPayment": True}
 
 
