@@ -51,7 +51,13 @@ from uvd_x402_sdk.exceptions import (
     PolicyRefusedError,
     StackKeyRedirectError,
     MAX_RETRY_AFTER_SECONDS,
-    _REF_SUFFIX,
+    _CODE_FIELDS,
+    _SPENT_NONCE_CODES,
+    _UNCONFIRMED_SETTLE_CODES,
+    _code_token,
+    _facilitator_code,
+    _may_have_sent,
+    _normalised_code,
     body_tx_hash,
     parse_facilitator_error_body,
     parse_retry_after,
@@ -578,6 +584,11 @@ def is_transient_error(exc: Exception, *, anti_double_settle: bool = True) -> bo
     """
     if isinstance(exc, X402TimeoutError):
         return True
+    if (
+        isinstance(exc, (PaymentSettlementError, PaymentVerificationError))
+        and _payment_token(exc).lower() == SETTLEMENT_IN_PROGRESS
+    ):
+        return True
     if admitted_authorization_code(exc) == AUTHORIZATION_IN_FLIGHT:
         return True
     if isinstance(exc, FacilitatorError):
@@ -619,44 +630,6 @@ def is_transient_error(exc: Exception, *, anti_double_settle: bool = True) -> bo
 # `receipt_request_conflict`; `authorization_in_flight` is transient instead.
 # See `admitted_authorization_code`).
 
-#: Codes with which a facilitator says "this authorization was already used",
-#: compared NORMALISED (lowercase, separators stripped) against the values of
-#: code-bearing fields, never against free text.
-_SPENT_NONCE_CODES = frozenset(
-    {
-        "nonceused",
-        "noncealreadyused",
-        "noncespent",
-        "nonceconsumed",
-        "alreadyused",
-        "alreadysettled",
-        "alreadyprocessed",
-        "duplicatenonce",
-        "duplicatepayment",
-        "authorizationused",
-        "authorizationalreadyused",
-        # Not a nonce code, and here on purpose: x402-rs caches only a
-        # SUCCESSFUL settle under an Idempotency-Key, so a conflict means a
-        # settle under that key already succeeded with another body. Under the
-        # key derive_idempotency_key() sends, that is this authorization.
-        "idempotencykeyconflict",
-        # Same reasoning: x402-rs answers `503 idempotency_cache_corrupt` only
-        # when the record under this key carries the SAME body hash -- a settle
-        # of this exact request that succeeded -- and cannot be parsed back.
-        "idempotencycachecorrupt",
-        # The receipt rail (x402-rs 2.39.0) on an authorization it already
-        # admitted, resent without the binding that admitted it: settled, or
-        # admitted for another purchase. Neither is a rejection. Its third
-        # answer, `authorization_in_flight`, is not here: the outcome is not
-        # final, and is_transient_error() reads it (503, the same request later).
-        "authorizationalreadysettled",
-        "receiptrequestconflict",
-        # The signed transaction was already taken by another settle, in flight
-        # or settled. The answer names no transaction, so nothing else in it
-        # says that the payment may have moved.
-        "transactionalreadysubmitted",
-    }
-)
 _SPENT_NONCE_CODE_FIELDS = ("code", "errorCode", "error_code", "error", "reason", "status")
 _SPENT_NONCE_PHRASES = (
     "already used",
@@ -674,10 +647,6 @@ _SPENT_NONCE_STEMS = ("used", "spent", "consumed", "duplicate", "replay")
 _NOT_SPENT_WORDS = re.compile(r"\b(?:refused|unused)\b")
 
 
-def _normalised_code(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(value).lower())
-
-
 def _spent_nonce_code(data: Any) -> Optional[str]:
     """A spent-nonce code anywhere in ``data`` (nested dicts and lists), verbatim."""
     pending = [data]
@@ -690,9 +659,13 @@ def _spent_nonce_code(data: Any) -> Optional[str]:
             continue
         for field in _SPENT_NONCE_CODE_FIELDS:
             value = current.get(field)
-            if value is not None and _normalised_code(value) in _SPENT_NONCE_CODES:
-                return str(value)
-        pending.extend(v for v in current.values() if isinstance(v, (dict, list)))
+            if isinstance(value, str) and _normalised_code(_code_token(value)) in _SPENT_NONCE_CODES:
+                return value
+        pending.extend(
+            value
+            for key, value in current.items()
+            if key not in _CODE_FIELDS and isinstance(value, (dict, list))
+        )
     return None
 
 
@@ -786,6 +759,15 @@ def is_spent_nonce_error(exc: Exception) -> bool:
     return spent_nonce_evidence(exc) is not None
 
 
+def _payment_token(exc: BaseException) -> str:
+    """The structured code on an HTTP error or a verify/settle verdict."""
+    if isinstance(exc, FacilitatorError):
+        return _code_token(exc.error_code)
+    if isinstance(exc, (PaymentSettlementError, PaymentVerificationError)):
+        return _code_token(exc.error_reason)
+    return ""
+
+
 def admitted_authorization_code(exc: Exception) -> Optional[str]:
     """The receipt rail's code, when this failure says the authorization was
     already admitted for a purchase this request did not bind.
@@ -825,7 +807,7 @@ def admitted_authorization_code(exc: Exception) -> Optional[str]:
         return None
     if not isinstance(code, str):
         return None
-    code = code.strip().lower()
+    code = _code_token(code).lower()
     return code if code in ADMITTED_AUTHORIZATION_CODES else None
 
 
@@ -868,8 +850,8 @@ def transient_503_response(
     retry_after = retry_after_seconds(exc, default_retry_after) or default_retry_after
     retry_after = min(float(retry_after), MAX_RETRY_AFTER_SECONDS)
     reason = facilitator_reason(exc)
-    if reason is None and getattr(exc, "error_code", None) == SETTLEMENT_IN_PROGRESS:
-        # The facilitator names this state in `error`, not `reason`.
+    token = _payment_token(exc).lower()
+    if token == SETTLEMENT_IN_PROGRESS:
         reason = SETTLEMENT_IN_PROGRESS
 
     body: Dict[str, Any] = dict(exc.to_dict())
@@ -877,7 +859,7 @@ def transient_503_response(
     body["retryAfter"] = retry_after
     if reason is not None:
         body["reason"] = reason
-        body["safeToRetry"] = write_retry_is_safe(reason)
+        body["safeToRetry"] = write_retry_is_safe(reason) and not _may_have_sent(token)
 
     # A hash in a FAILURE body means the facilitator got as far as
     # BROADCASTING. The 503 itself still stands -- the caller reached here by
@@ -1026,7 +1008,7 @@ def _settle_refused_after_verify(exc: FacilitatorError) -> bool:
         return False
     if status == 403:
         return False
-    token = _REF_SUFFIX.sub("", exc.error_code or "")
+    token = _code_token(exc.error_code)
     if token in _SETTLE_REQUEST_REFUSALS or token.startswith(_SETTLE_REQUEST_REFUSAL_PREFIXES):
         return False
     return True
@@ -1219,6 +1201,9 @@ def _failure_answer(
         body, headers = transient_503_response(exc)
         return PAYMENT_TRANSIENT, (503, body, _with_receipt(headers, exc))
     settled = settle_attempted or getattr(exc, "operation", None) == "settle"
+    token = _payment_token(exc).lower()
+    if settled and (token in _UNCONFIRMED_SETTLE_CODES or token == SETTLEMENT_IN_PROGRESS):
+        return PAYMENT_UNCONFIRMED, _may_have_settled_response(exc, None)
     if settled and isinstance(exc, FacilitatorError) and (
         (exc.status_code or 0) >= 500 or _settle_refused_after_verify(exc)
     ):
@@ -2310,6 +2295,8 @@ class X402Client:
                 )
 
             data = response.json()
+            if isinstance(data, dict) and not data.get("isValid"):
+                data["invalidReason"] = _facilitator_code(data, "invalidReason")
             verify_response = VerifyResponse(**data)
             verify_response.idempotency_key = binding.key
 
@@ -2510,8 +2497,8 @@ class X402Client:
                 (``SettleResponse.proof_of_payment`` dumped by alias), or
                 ``None`` without one.
               - ``safe_to_retry`` (Optional[bool]): on failure,
-                ``FacilitatorError.safe_to_retry``; ``None`` for any other
-                error and on success.
+                ``FacilitatorError.safe_to_retry`` or ``False`` for a settle
+                code in the facilitator's may-have-sent list. Otherwise ``None``.
 
             ``tx_hash``, ``payment_id`` and ``error_code`` are what turns a
             refusal to retry into something the caller can act on: without
@@ -2539,6 +2526,9 @@ class X402Client:
                 safe_to_retry = exc.safe_to_retry
             elif isinstance(exc, PaymentSettlementError):
                 tx_hash = exc.tx_hash
+                if _may_have_sent(_code_token(exc.error_reason)):
+                    error_code = exc.error_reason
+                    safe_to_retry = False
             return {
                 "success": False,
                 "tx_hash": tx_hash,
@@ -2636,6 +2626,7 @@ class X402Client:
                 # x402-rs answers a settle whose re-validation fails in the
                 # shape of a verify (`200 {"isValid": false, "invalidReason"}`):
                 # a rejection, raised as one instead of failing to parse.
+                data["invalidReason"] = _facilitator_code(data, "invalidReason")
                 rejected = VerifyResponse(**data)
                 raise PaymentSettlementError(
                     message=f"Payment settlement failed: {rejected.invalidReason}",
@@ -2646,6 +2637,8 @@ class X402Client:
                     error_reason=rejected.invalidReason,
                     response_body=_response_text(response),
                 )
+            if isinstance(data, dict) and not data.get("success"):
+                data["errorReason"] = _facilitator_code(data, "errorReason")
             settle_response = SettleResponse(**data)
             settle_response.idempotent_replayed = _response_replayed(response)
             settle_response.idempotency_key = binding.key

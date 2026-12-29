@@ -76,6 +76,7 @@ from web3 import Web3
 
 from uvd_x402_sdk.escrow_contracts import ESCROW_CONTRACTS, ESCROW_OPERATORS
 from uvd_x402_sdk.evm_address import normalize_evm_address
+from uvd_x402_sdk.exceptions import _facilitator_code
 from uvd_x402_sdk.networks import get_network_by_chain_id
 from uvd_x402_sdk.stack_key import (
     refuse_redirect,
@@ -1027,7 +1028,9 @@ class AdvancedEscrowClient:
                     salt=pi_dict["salt"],
                 )
             else:
-                return AuthorizationResult(success=False, error=result.get("errorReason"))
+                return AuthorizationResult(
+                    success=False, error=_facilitator_code(result, "errorReason")
+                )
         except Exception as e:
             return AuthorizationResult(success=False, error=str(e))
 
@@ -1252,8 +1255,7 @@ class AdvancedEscrowClient:
                 return TransactionResult(
                     success=False,
                     error=(
-                        result.get("errorReason")
-                        or result.get("error")
+                        _facilitator_code(result, "errorReason")
                         or f"{action} refused with no reason "
                         f"(HTTP {response.status_code}, body keys: "
                         f"{sorted(result.keys())})"
@@ -1400,10 +1402,9 @@ class AdvancedEscrowClient:
         refuse_redirect(response, "escrow_state")
         result = response.json()
 
-        if "error" in result or "errorReason" in result:
-            raise RuntimeError(
-                f"Escrow state query failed: {result.get('errorReason', result.get('error'))}"
-            )
+        code = _facilitator_code(result, "errorReason")
+        if code:
+            raise RuntimeError(f"Escrow state query failed: {code}")
 
         return result
 

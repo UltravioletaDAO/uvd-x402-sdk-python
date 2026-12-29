@@ -386,12 +386,16 @@ def write_retry_is_safe(reason: Optional[str]) -> bool:
 #: settle of this same request under this key already SUCCEEDED and its cached
 #: answer cannot be read back. ``transaction_already_submitted``: this settle
 #: sent nothing, and another one that took the same signed transaction may have.
-SETTLE_MAY_HAVE_SENT_ERRORS = frozenset(
+_UNCONFIRMED_SETTLE_CODES = frozenset(
     {
         "settlement_unconfirmed",
         "broadcast_uncertain",
         "receipt_pending",
         "receipt_response_unreadable",
+    }
+)
+SETTLE_MAY_HAVE_SENT_ERRORS = _UNCONFIRMED_SETTLE_CODES | frozenset(
+    {
         "idempotency_cache_corrupt",
         "transaction_already_submitted",
     }
@@ -406,6 +410,89 @@ _REF_SUFFIX = re.compile(r"\s*\(ref: [^)]*\)\s*$")
 #: these; the ERROR path read one — the same defect with the consequences
 #: inverted, since it is on the error path that a missed hash costs money.
 _TX_HASH_KEYS = ("txHash", "tx_hash", "transaction_hash")
+
+
+def _code_token(value: Any) -> str:
+    """Compare the token while keeping the wire value for diagnostics."""
+    if not isinstance(value, str):
+        return ""
+    return _REF_SUFFIX.sub("", value.strip()).strip()
+
+
+#: Codes with which a facilitator says "this authorization was already used",
+#: compared NORMALISED (lowercase, separators stripped) against the values of
+#: code-bearing fields, never against free text.
+_SPENT_NONCE_CODES = frozenset(
+    {
+        "nonceused",
+        "noncealreadyused",
+        "noncespent",
+        "nonceconsumed",
+        "alreadyused",
+        "alreadysettled",
+        "alreadyprocessed",
+        "duplicatenonce",
+        "duplicatepayment",
+        "authorizationused",
+        "authorizationalreadyused",
+        # Not a nonce code, and here on purpose: x402-rs caches only a
+        # SUCCESSFUL settle under an Idempotency-Key, so a conflict means a
+        # settle under that key already succeeded with another body. Under the
+        # key derive_idempotency_key() sends, that is this authorization.
+        "idempotencykeyconflict",
+        # Same reasoning: x402-rs answers `503 idempotency_cache_corrupt` only
+        # when the record under this key carries the SAME body hash -- a settle
+        # of this exact request that succeeded -- and cannot be parsed back.
+        "idempotencycachecorrupt",
+        # The receipt rail (x402-rs 2.39.0) on an authorization it already
+        # admitted, resent without the binding that admitted it: settled, or
+        # admitted for another purchase. Neither is a rejection. Its third
+        # answer, `authorization_in_flight`, is not here: the outcome is not
+        # final, and is_transient_error() reads it (503, the same request later).
+        "authorizationalreadysettled",
+        "receiptrequestconflict",
+        # The signed transaction was already taken by another settle, in flight
+        # or settled. The answer names no transaction, so nothing else in it
+        # says that the payment may have moved.
+        "transactionalreadysubmitted",
+    }
+)
+
+
+def _normalised_code(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", value.lower())
+
+
+def _may_have_sent(code: str) -> bool:
+    code = code.lower()
+    normalised = _normalised_code(code)
+    return (
+        code in SETTLE_MAY_HAVE_SENT_ERRORS
+        or (
+            normalised in _SPENT_NONCE_CODES
+            and any(normalised == _normalised_code(item) for item in SETTLE_MAY_HAVE_SENT_ERRORS)
+        )
+        or code in ADMITTED_AUTHORIZATION_CODES
+        or code == SETTLEMENT_IN_PROGRESS
+    )
+
+
+_CODE_FIELDS = ("error", "errorReason", "invalidReason")
+
+
+def _facilitator_code(body: Dict[str, Any], primary: str = "error") -> Optional[str]:
+    """Read the original code, preferring payment evidence across fields."""
+    first: Optional[str] = None
+    for field in dict.fromkeys((primary, *_CODE_FIELDS)):
+        value = body.get(field)
+        token = _code_token(value)
+        if not token:
+            continue
+        if _normalised_code(token) in _SPENT_NONCE_CODES:
+            return str(value)
+        if first is None or _may_have_sent(token):
+            first = str(value)
+    return first
 
 
 def body_tx_hash(body: Any) -> Optional[str]:
@@ -466,14 +553,13 @@ def parse_facilitator_error_body(response_body: Optional[str]) -> Dict[str, Any]
         return empty
 
     payment_id = parsed.get("paymentId") or parsed.get("payment_id")
-    error_code = parsed.get("error")
     reason = parsed.get("reason")
     retryable = parsed.get("retryable")
     safe_to_retry = parsed.get("safeToRetry")
     return {
         "transaction": body_tx_hash(parsed),
         "payment_id": str(payment_id) if isinstance(payment_id, str) and payment_id else None,
-        "error_code": str(error_code) if isinstance(error_code, str) and error_code else None,
+        "error_code": _facilitator_code(parsed),
         "reason": reason if isinstance(reason, str) and reason else None,
         "retryable": retryable if isinstance(retryable, bool) else None,
         "safe_to_retry": safe_to_retry if isinstance(safe_to_retry, bool) else None,
@@ -563,15 +649,13 @@ class FacilitatorError(X402Error):
         "May be on chain" is read first and wins: a body that says both is
         treated as the one that can cost a second payment.
         """
-        token = _REF_SUFFIX.sub("", fields.get("error_code") or "")
+        token = _code_token(fields.get("error_code"))
         reason = reason if reason is not None else fields.get("reason")
         if (
             fields.get("retryable") is False
             or fields.get("transaction") is not None
             or getattr(receipt, "status", None) in ("pending", "unknown")
-            or token in SETTLE_MAY_HAVE_SENT_ERRORS
-            or token in ADMITTED_AUTHORIZATION_CODES
-            or token == SETTLEMENT_IN_PROGRESS
+            or _may_have_sent(token)
             or reason in WRITE_AMBIGUOUS_REASONS
         ):
             return False
@@ -607,9 +691,10 @@ class FacilitatorError(X402Error):
         ``409 authorization_in_flight``, the same state for a resend without
         the binding (the same request later learns the outcome).
         """
-        if status_code == 202 and fields.get("error_code") == SETTLEMENT_IN_PROGRESS:
+        token = _code_token(fields.get("error_code")).lower()
+        if status_code == 202 and token == SETTLEMENT_IN_PROGRESS:
             return fields.get("retryable") is not False
-        if status_code == 409 and fields.get("error_code") == AUTHORIZATION_IN_FLIGHT:
+        if status_code == 409 and token == AUTHORIZATION_IN_FLIGHT:
             # Named, not read from the body: its `retryable: false` means "this
             # request never gets the success back", not "no verdict will come".
             # The same request later learns the outcome (the TypeScript SDK

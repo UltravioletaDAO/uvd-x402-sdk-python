@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [0.118.2] - 2026-12-29
+
+- The settle code is read from every field and form the facilitator uses.
+
 ## [0.118.1] - 2026-12-26
 
 - **[money] Fixed: a settle answered `transaction_already_submitted` is no longer read as a rejection.** The code says another settle already took the same signed transaction, in flight or settled, and the answer names no transaction. `payment_failure_verdict` said `rejected` (`may_ask_new_payment` true) for a `200 success: false` with it, and the middlewares and decorators answered their own `402` / `400`, which asks the buyer to sign another payment. It is now `unconfirmed`, and they answer `409` with `reason: "transaction_already_submitted"`, `spentNonceEvidence: "structured"` and `retryable: false`. The same from `/verify`, and as the `error` of an HTTP error, where a `5xx` was `503` + `Retry-After` and most settle `4xx`s were `500`.
