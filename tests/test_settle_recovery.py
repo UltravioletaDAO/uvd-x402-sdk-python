@@ -171,8 +171,13 @@ def test_a_resend_that_settled_is_the_settle(retry: bool) -> None:
 # -- a 202 under the binding that admitted the payment ---------------------------
 
 
-def test_a_payment_in_flight_is_awaited_under_its_binding() -> None:
-    client, keys = _facilitator(httpx.ReadTimeout, IN_FLIGHT, IN_FLIGHT, SETTLED)
+@pytest.mark.parametrize("receipt", [None, "pending", "unknown"])
+def test_a_payment_in_flight_is_awaited_under_its_binding(receipt: str | None) -> None:
+    """Its receipt, which has no outcome yet, does not end the wait either."""
+    body = {"error": "settlement_in_progress"}
+    if receipt is not None:
+        body["receipt"] = _receipt(receipt, None, None)
+    client, keys = _facilitator(httpx.ReadTimeout, (202, body, {}), (202, body, {}), SETTLED)
 
     assert client.settle_payment(client.extract_payload(x_payment()), PRICE).success
 
@@ -247,8 +252,11 @@ NAMED_HTTP: dict[str, Answer] = {
     "502 a transaction": (502, {"error": "future_token", "transaction": TX}, {}),
     "502 the writer's reason": (
         502, {"error": "text", "reason": "forward_unconfirmed" + REF}, {}),
-    "502 a receipt without an outcome": (502, {
-        "error": "future_token", "retryable": False, "receipt": _receipt("unknown", None, None)}, {}),
+    "502 a receipt without an outcome": (
+        502,
+        {"error": "future_token", "retryable": False, "receipt": _receipt("unknown", None, None)},
+        {},
+    ),
     "400 wording": (400, {"error": "authorization is used or canceled"}, {}),
 }
 
