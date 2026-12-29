@@ -13,6 +13,7 @@ from uvd_x402_sdk.client import (
     PAYMENT_TRANSIENT,
     PAYMENT_UNCONFIRMED,
     _undelivered_response,
+    is_transient_error,
     payment_failure_verdict,
     spent_nonce_evidence,
 )
@@ -122,7 +123,8 @@ def test_writer_code() -> None:
     exc = FacilitatorError("x", 502, json.dumps(body), reason="holder_unknown")
     assert exc.safe_to_retry is False
     verdict = payment_failure_verdict(exc)
-    assert verdict.body and verdict.body["safeToRetry"] is False
+    assert verdict.kind == PAYMENT_UNCONFIRMED
+    assert verdict.body and verdict.body["safeToReplay"] is False
 
 
 @pytest.mark.parametrize("value", [CODE + "_extra", "0x" + CODE, "0X" + CODE, "α" + CODE + "x", CODE + " (ref: open"])
@@ -147,18 +149,32 @@ def test_escrow_code(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(client, "_compute_nonce", lambda info: "nonce")
     monkeypatch.setattr(client, "_sign_erc3009", lambda auth: "signature")
     body = {"success": False, "errorReason": 42, "error": CODE + REF}
-    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: httpx.Response(400, json=body))
+    response = httpx.Response(400, json=body)
+    monkeypatch.setattr(httpx, "post", lambda *args, **kwargs: response)
     info = _pi()
     assert client.authorize(info).error == CODE + REF
     assert client.release_via_facilitator(info).error == CODE + REF
     with pytest.raises(RuntimeError, match=CODE):
         client.query_escrow_state(info)
-    body.clear()
-    body.update({"error": None, "capturableAmount": "10000"})
+    for data in ({"error": None}, {"error": 42}, {"error": {"message": "unavailable"}}, []):
+        response = httpx.Response(400, json=data)
+        with pytest.raises(RuntimeError, match="HTTP 400"):
+            client.query_escrow_state(info)
+    response = httpx.Response(502, text="Gateway unavailable")
+    with pytest.raises(RuntimeError, match="HTTP 502"):
+        client.query_escrow_state(info)
+    response = httpx.Response(200, content=b"null")
+    with pytest.raises(TypeError, match="JSON object"):
+        client.query_escrow_state(info)
+    response = httpx.Response(200, text="Unreadable")
+    with pytest.raises(ValueError):
+        client.query_escrow_state(info)
+    body = {"error": None, "capturableAmount": "10000"}
+    response = httpx.Response(200, json=body)
     assert client.query_escrow_state(info) == body
 
 
-@pytest.mark.parametrize("other", [{"reason": CODE}, [{"error": CODE}], None, 0, False, ""])
+@pytest.mark.parametrize("other", [{"reason": [CODE]}, [{"message": CODE}], None, 0, False, ""])
 @pytest.mark.parametrize("field", ["error", "errorReason", "invalidReason"])
 def test_code_values(field: str, other: Any) -> None:
     answer = {"success": False, field: other}
@@ -232,7 +248,7 @@ def test_settle_status(field: str) -> None:
     assert payment_failure_verdict(caught.value).kind == PAYMENT_TRANSIENT
 
 
-@pytest.mark.parametrize("field", ["code", "errorCode", "error_code"])
+@pytest.mark.parametrize("field", ["code", "errorCode", "error_code", "error", "reason", "status"])
 @pytest.mark.parametrize("as_list", [False, True])
 @pytest.mark.parametrize("suffix", ["", REF])
 @pytest.mark.parametrize("code", [CODE, "idempotency_key_conflict"])
@@ -290,13 +306,15 @@ def test_mixed_writer_codes(field: str, other: str, suffix: str) -> None:
 
 @pytest.mark.parametrize("suffix", ["", REF])
 @pytest.mark.parametrize("field", ["error", "errorReason", "invalidReason"])
-@pytest.mark.parametrize("status", [200, 400, 403, 429])
+@pytest.mark.parametrize("status", [200, 400, 403, 429, 502])
 @pytest.mark.parametrize("code", [
     "settlement_unconfirmed", "broadcast_uncertain", "receipt_pending",
     "receipt_response_unreadable", "future_token",
 ])
 def test_verify_outcome(code: str, status: int, field: str, suffix: str) -> None:
     body = {"isValid": False, field: code + suffix}
+    if code == "future_token" and status == 502:
+        body["retryable"] = False
     client = client_for(Facilitator({"status": status, "body": json.dumps(body)}))
     with pytest.raises((PaymentVerificationError, FacilitatorError)) as caught:
         client.verify_payment(evm_payload(), Decimal("0.01"))
@@ -310,7 +328,7 @@ def test_verify_outcome(code: str, status: int, field: str, suffix: str) -> None
     elif code == "future_token":
         assert verdict.kind == PAYMENT_REJECTED
         assert verdict.may_ask_new_payment is True
-        assert response is None
+        assert (response[0] if response else None) == (500 if status == 502 else None)
     else:
         assert verdict.kind == PAYMENT_UNCONFIRMED
         assert verdict.may_ask_new_payment is False
@@ -379,7 +397,7 @@ def test_boolean_string(flag: str) -> None:
 
 
 @pytest.mark.parametrize("value", [
-    {"error": CODE}, {"reason": CODE}, {"status": CODE}, [{"message": CODE}],
+    [{"message": CODE}], {"error": [CODE]}, {"reason": "future_token"}, {"status": None},
     {"code": "0x" + CODE}, {"errorCode": "0X" + CODE}, {"code": "α" + CODE + "x"},
 ])
 def test_nested_diagnostics(value: Any) -> None:
@@ -398,12 +416,94 @@ def test_nested_detail() -> None:
     assert response and response[0] == 409 and response[1]["reason"] == raw
 
 
+@pytest.mark.parametrize("field", ["code", "errorCode", "reason", "status"])
+def test_http_code_fields(field: str) -> None:
+    exc = FacilitatorError("x", 502, json.dumps({field: CODE + REF}))
+    assert exc.error_code == CODE + REF
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED
+
+
 def test_nested_verify_outcome() -> None:
     body = {"error": [{"code": "receipt_pending" + REF}]}
     exc = FacilitatorError("x", 403, json.dumps(body), operation="verify")
     assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED
     response = _undelivered_response(exc)
     assert response and response[0] == 500
+
+
+def test_root_http_list_preserves_nested_code() -> None:
+    raw = CODE + REF
+    answer = {"status": 403, "body": json.dumps([{"error": {"reason": raw}}])}
+    client = client_for(Facilitator(answer))
+    with pytest.raises(FacilitatorError) as caught:
+        client.verify_payment(evm_payload(), Decimal("0.01"))
+    verdict = payment_failure_verdict(caught.value)
+    assert verdict.kind == PAYMENT_UNCONFIRMED
+    assert verdict.may_ask_new_payment is False
+    assert verdict.error_code == raw
+    assert verdict.body and verdict.body["reason"] == raw
+
+
+def test_verify_in_progress_http() -> None:
+    raw = "settlement_in_progress" + REF
+    answer = {"status": 403, "body": json.dumps({"errorReason": raw})}
+    client = client_for(Facilitator(answer))
+    with pytest.raises(FacilitatorError) as caught:
+        client.verify_payment(evm_payload(), Decimal("0.01"))
+    verdict = payment_failure_verdict(caught.value)
+    assert verdict.kind == PAYMENT_UNCONFIRMED
+    assert verdict.may_ask_new_payment is False
+    assert verdict.error_code == raw
+    assert verdict.body and verdict.body["safeToReplay"] is False
+
+
+def test_verify_unknown_retryable_http() -> None:
+    answer = {"status": 502, "body": json.dumps({"errorReason": "future_token"})}
+    client = client_for(Facilitator(answer))
+    with pytest.raises(FacilitatorError) as caught:
+        client.verify_payment(evm_payload(), Decimal("0.01"))
+    verdict = payment_failure_verdict(caught.value)
+    assert verdict.kind == PAYMENT_TRANSIENT
+    assert verdict.may_ask_new_payment is False
+    assert verdict.error_code == "future_token"
+
+
+def test_settle_code_veto_survives_hash_opt_out() -> None:
+    exc = FacilitatorError("x", 502, json.dumps({"error": "receipt_pending" + REF}))
+    assert is_transient_error(exc, anti_double_settle=False) is False
+
+
+@pytest.mark.parametrize("field", ["error", "errorReason", "invalidReason", "detail"])
+def test_legacy_settle_http_sends_once(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    raw = "receipt_pending" + REF
+    value = [{"status": raw}] if field == "detail" else raw
+    body = {field: value, "safeToRetry": True}
+    answer = {"status": 502, "body": json.dumps(body)}
+    facilitator = Facilitator(answer, answer, answer)
+    client = client_for(facilitator)
+    monkeypatch.setattr("uvd_x402_sdk.client.time.sleep", lambda seconds: None)
+
+    result = client.try_settle_payment(evm_payload(), Decimal("0.01"), retry=True)
+
+    assert len(facilitator.requests) == 1
+    assert result["success"] is False
+    assert result["error_code"] == raw
+    assert result["safe_to_retry"] is False
+
+
+def test_admitted_settle_http_reuses_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    pending = {"status": 202, "body": json.dumps({"errorReason": "settlement_in_progress" + REF})}
+    settled = {"status": 200, "body": json.dumps({"success": True, "network": "base"})}
+    facilitator = Facilitator(pending, settled)
+    client = client_for(facilitator)
+    monkeypatch.setattr("uvd_x402_sdk.client.time.sleep", lambda seconds: None)
+
+    result = client.settle_payment(evm_payload(), Decimal("0.01"), retry=True, idempotency_key="purchase-1")
+
+    assert result.success is True
+    first, replay = facilitator.requests
+    assert first.headers["Idempotency-Key"] == replay.headers["Idempotency-Key"] == "purchase-1"
+    assert first.content == replay.content
 
 
 @pytest.mark.parametrize("field", ["error", "errorReason", "invalidReason"])

@@ -1400,11 +1400,19 @@ class AdvancedEscrowClient:
             **self._stack_key_kwargs(),
         )
         refuse_redirect(response, "escrow_state")
-        result = response.json()
+        try:
+            result = response.json()
+        except ValueError:
+            if response.is_success:
+                raise
+            result = None
 
-        code = _facilitator_code(result, "errorReason")
-        if code:
-            raise RuntimeError(f"Escrow state query failed: {code}")
+        code = _facilitator_code(result, "errorReason") if isinstance(result, dict) else None
+        if code or not response.is_success:
+            detail = code or f"HTTP {response.status_code}"
+            raise RuntimeError(f"Escrow state query failed: {detail}")
+        if not isinstance(result, dict):
+            raise TypeError("Escrow state response must be a JSON object")
 
         return result
 

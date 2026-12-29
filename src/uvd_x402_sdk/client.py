@@ -52,6 +52,7 @@ from uvd_x402_sdk.exceptions import (
     StackKeyRedirectError,
     MAX_RETRY_AFTER_SECONDS,
     _CODE_FIELDS,
+    _HTTP_CODE_FIELDS,
     _SPENT_NONCE_CODES,
     _UNCONFIRMED_SETTLE_CODES,
     _code_token,
@@ -563,7 +564,8 @@ def is_transient_error(exc: Exception, *, anti_double_settle: bool = True) -> bo
       default): the facilitator can fail AFTER broadcasting, and treating
       that as retryable risks a double-settle. That guard lived only in the
       private settle path until now.
-    * A 5xx whose body states ``"retryable": false`` -> final, and
+    * A 5xx whose body names a possible broadcast or admission, or states
+      ``"retryable": false`` -> final, and
       ``anti_double_settle=False`` does NOT lift that. The opt-out exists to
       let a caller own the risk of an INFERENCE the SDK drew from a hash; it
       is not a licence to contradict a facilitator that said so outright.
@@ -599,11 +601,13 @@ def is_transient_error(exc: Exception, *, anti_double_settle: bool = True) -> bo
             return _payment_token(exc).lower() not in _UNCONFIRMED_SETTLE_CODES
         if exc.status_code >= 500:
             if not anti_double_settle:
-                # Same verdict with the hash signal disarmed: an explicit
-                # ``retryable: false`` still stands.
+                # Disable the hash signal alone, keeping the flag and code.
                 return FacilitatorError._retryable_verdict(
                     exc.status_code,
-                    {"retryable": parse_facilitator_error_body(exc.response_body)["retryable"]},
+                    {
+                        "retryable": parse_facilitator_error_body(exc.response_body)["retryable"],
+                        "error_code": exc.error_code,
+                    },
                 )
             return exc.retryable
         if exc.status_code == 202:
@@ -631,7 +635,6 @@ def is_transient_error(exc: Exception, *, anti_double_settle: bool = True) -> bo
 # `receipt_request_conflict`; `authorization_in_flight` is transient instead.
 # See `admitted_authorization_code`).
 
-_SPENT_NONCE_CODE_FIELDS = ("code", "errorCode", "error_code", "error", "reason", "status")
 _SPENT_NONCE_PHRASES = (
     "already used",
     "already settled",
@@ -658,7 +661,7 @@ def _spent_nonce_code(data: Any) -> Optional[str]:
             continue
         if not isinstance(current, dict):
             continue
-        for field in _SPENT_NONCE_CODE_FIELDS:
+        for field in _HTTP_CODE_FIELDS:
             value = current.get(field)
             if isinstance(value, str) and _normalised_code(_code_token(value)) in _SPENT_NONCE_CODES:
                 return value
@@ -769,11 +772,12 @@ def _payment_token(exc: BaseException) -> str:
     return ""
 
 
-def _verify_reported_broadcast(exc: X402Error) -> bool:
-    """A verify verdict or client error can report a prior broadcast."""
-    if isinstance(exc, FacilitatorError) and not 400 <= (exc.status_code or 0) < 500:
+def _reported_settlement_activity(exc: X402Error) -> bool:
+    """A verdict or HTTP error can report an earlier send or admission."""
+    if isinstance(exc, FacilitatorError) and (exc.status_code or 0) < 400:
         return False
-    return _payment_token(exc).lower() in _UNCONFIRMED_SETTLE_CODES
+    token = _payment_token(exc).lower()
+    return token in _UNCONFIRMED_SETTLE_CODES or token == SETTLEMENT_IN_PROGRESS
 
 
 def admitted_authorization_code(exc: Exception) -> Optional[str]:
@@ -1210,7 +1214,7 @@ def _failure_answer(
         return PAYMENT_TRANSIENT, (503, body, _with_receipt(headers, exc))
     settled = settle_attempted or getattr(exc, "operation", None) == "settle"
     token = _payment_token(exc).lower()
-    if _verify_reported_broadcast(exc) or (
+    if _reported_settlement_activity(exc) or (
         settled and (token in _UNCONFIRMED_SETTLE_CODES or token == SETTLEMENT_IN_PROGRESS)
     ):
         return PAYMENT_UNCONFIRMED, _may_have_settled_response(exc, None)
@@ -1330,7 +1334,7 @@ def _kind_without_answer(exc: BaseException, settle_attempted: bool) -> tuple[st
         return PAYMENT_UNCONFIRMED, None
     if probe(lambda: is_transient_error(exc)):
         return PAYMENT_TRANSIENT, None
-    if probe(lambda: _verify_reported_broadcast(exc)):
+    if probe(lambda: _reported_settlement_activity(exc)):
         return PAYMENT_UNCONFIRMED, None
     if settle_attempted or probe(lambda: getattr(exc, "operation", None)) == "settle":
         return PAYMENT_UNCONFIRMED, None
@@ -2748,6 +2752,8 @@ class X402Client:
                 ``settlement.id`` with the seller's own records first. Never a
                 402 either, and not a timeout: resending the same request
                 without a binding never gets the success back.
+            FacilitatorError: A final 5xx on the resend, preserving the
+                facilitator's evidence for reconciliation.
         """
         url = facilitator_url or self.config.facilitator_url
         sent_headers = headers or self._facilitator_headers(
@@ -2799,6 +2805,8 @@ class X402Client:
                     "success to deliver on, and not a rejection.",
                     refusal.error_code,
                 )
+                raise refusal
+            if response.status_code >= 500 and not refusal.retryable:
                 raise refusal
             if not (refusal.status_code == 202 and refusal.retryable):
                 break

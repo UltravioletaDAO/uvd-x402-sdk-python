@@ -8,7 +8,7 @@ failure scenarios in the payment flow.
 import json
 import re
 from decimal import Decimal
-from typing import Optional, List, Dict, Any, Iterator
+from typing import Optional, List, Dict, Any, Iterator, Union
 
 
 #: How much of the facilitator's response body a :class:`PaymentSettlementError`
@@ -479,31 +479,44 @@ def _may_have_sent(code: str) -> bool:
 
 
 _CODE_FIELDS = ("error", "errorReason", "invalidReason")
+_HTTP_CODE_FIELDS = ("code", "errorCode", "error_code", "error", "reason", "status")
 
 
-def _error_codes(body: Dict[str, Any], primary: str) -> Iterator[str]:
-    """Read string fields and explicit HTTP code keys, never container text."""
-    for field in dict.fromkeys((primary, *_CODE_FIELDS)):
+def _nested_http_codes(container: Union[Dict[str, Any], List[Any]]) -> Iterator[str]:
+    """Only named text leaves carry codes inside HTTP containers."""
+    pending: List[Any] = [container]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            for key in _HTTP_CODE_FIELDS:
+                code = item.get(key)
+                if isinstance(code, str) and _may_have_sent(_code_token(code)):
+                    yield code
+            pending.extend(v for v in item.values() if isinstance(v, (list, dict)))
+
+
+def _error_codes(body: Union[Dict[str, Any], List[Any]], primary: str) -> Iterator[str]:
+    """Read verdict fields and recognized codes in HTTP error bodies."""
+    if isinstance(body, list):
+        yield from _nested_http_codes(body)
+        return
+    fields = dict.fromkeys((primary, *_CODE_FIELDS))
+    if primary == "error":
+        fields.update(dict.fromkeys(body))
+    for field in fields:
         value = body.get(field)
         if isinstance(value, str):
-            yield value
+            if field in _CODE_FIELDS or (
+                field in _HTTP_CODE_FIELDS and _may_have_sent(_code_token(value))
+            ):
+                yield value
         elif primary == "error" and isinstance(value, (dict, list)):
-            # HTTP errors may wrap a code in an object or a list. An echoed
-            # reason or an unlabelled string in a list is not a code.
-            pending: List[Any] = [value]
-            while pending:
-                item = pending.pop()
-                if isinstance(item, list):
-                    pending.extend(item)
-                elif isinstance(item, dict):
-                    for key in ("code", "errorCode", "error_code"):
-                        code = item.get(key)
-                        if isinstance(code, str) and _may_have_sent(_code_token(code)):
-                            yield code
-                    pending.extend(v for v in item.values() if isinstance(v, (list, dict)))
+            yield from _nested_http_codes(value)
 
 
-def _facilitator_code(body: Dict[str, Any], primary: str = "error") -> Optional[str]:
+def _facilitator_code(body: Union[Dict[str, Any], List[Any]], primary: str = "error") -> Optional[str]:
     """Preserve the raw code and prefer prior use, then an uncertain broadcast."""
     first: Optional[str] = None
     uncertain: Optional[str] = None
@@ -573,6 +586,9 @@ def parse_facilitator_error_body(response_body: Optional[str]) -> Dict[str, Any]
     try:
         parsed = json.loads(response_body)
     except (ValueError, TypeError):
+        return empty
+    if isinstance(parsed, list):
+        empty["error_code"] = _facilitator_code(parsed)
         return empty
     if not isinstance(parsed, dict):
         return empty
@@ -706,7 +722,8 @@ class FacilitatorError(X402Error):
            called**. A hash in a FAILURE body means the facilitator got as far
            as BROADCASTING, so re-sending risks a double-settle. This is the
            general form of the rule and covers codes that do not exist yet;
-        3. nothing else. An unreadable body leaves the status verdict standing.
+        3. a 5xx with a recognized code for a possible broadcast or admission.
+           This covers older responses with neither a hash nor a retry flag.
 
         Two answers below 500 are transient by name: ``202
         settlement_in_progress``, the receipt rail's answer to a resend that
@@ -731,6 +748,8 @@ class FacilitatorError(X402Error):
         if fields.get("retryable") is False:
             return False
         if fields.get("transaction") is not None:
+            return False
+        if status_code is not None and status_code >= 500 and _may_have_sent(token):
             return False
         return True
 

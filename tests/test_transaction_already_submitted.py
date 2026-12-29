@@ -56,17 +56,16 @@ def _http(status: int, code: str = CODE) -> Answer:
     return status, {"error": code}, {}
 
 
-#: The answers of a ``/settle`` that carry the code, and how many settles the
-#: client sends for each with ``retry=True``: only a 5xx is sent again.
-SETTLE_ANSWERS: dict[str, tuple[Answer, int]] = {
-    "200 success:false": (_not_settled(CODE), 1),
-    "200 isValid:false": (_not_valid(CODE), 1),
-    "400": (_http(400), 1),
-    "403": (_http(403), 1),
-    "409": (_http(409), 1),
-    "500": (_http(500), 3),
-    "502": (_http(502), 3),
-    "503": (_http(503), 3),
+#: The answers of a ``/settle`` that carry the code.
+SETTLE_ANSWERS: dict[str, Answer] = {
+    "200 success:false": _not_settled(CODE),
+    "200 isValid:false": _not_valid(CODE),
+    "400": _http(400),
+    "403": _http(403),
+    "409": _http(409),
+    "500": _http(500),
+    "502": _http(502),
+    "503": _http(503),
 }
 
 
@@ -108,12 +107,11 @@ def _assert_unconfirmed(exc: X402Error) -> None:
 def test_a_settle_that_answers_it_is_unconfirmed(
     scripted, name: str, retry: bool  # noqa: F811
 ) -> None:
-    answer, attempts = SETTLE_ANSWERS[name]
-    rail = scripted(settle=answer)
+    rail = scripted(settle=SETTLE_ANSWERS[name])
 
     _assert_unconfirmed(_settle(rail.url, retry))
 
-    assert rail.calls == ["/settle"] * (attempts if retry else 1)
+    assert rail.calls == ["/settle"]
 
 
 @pytest.mark.parametrize(
@@ -252,6 +250,26 @@ def test_a_timeout_then_a_retry_that_meets_it_is_unconfirmed() -> None:
     _assert_unconfirmed(_raised(lambda: client.settle_payment(payload, PRICE, retry=True)))
 
     assert len(keys) == 3 and len(set(keys)) == 1
+
+
+@pytest.mark.parametrize("code, attempts", [("receipt_pending (ref: example)", 2), ("future_token", 3)])
+@pytest.mark.parametrize("retry", [False, True])
+def test_a_timeout_preserves_the_retry_verdict_of_the_follow_up(code: str, attempts: int, retry: bool) -> None:
+    refusal = _http(502, code)
+    reply = refusal if attempts == 2 else (200, {"success": True, "network": "base"}, {})
+    client, keys = _facilitator(httpx.ReadTimeout, refusal, reply, reply)
+    payload = client.extract_payload(x_payment())
+
+    if attempts == 2:
+        exc = _raised(lambda: client.settle_payment(payload, PRICE, retry=retry))
+        verdict = payment_failure_verdict(exc)
+        assert verdict.kind == PAYMENT_UNCONFIRMED and verdict.error_code == code
+    elif retry:
+        assert client.settle_payment(payload, PRICE, retry=True).success
+    else:
+        with pytest.raises(X402TimeoutError):
+            client.settle_payment(payload, PRICE, retry=False)
+    assert len(keys) == (attempts if retry else 2) and keys[0] is not None and len(set(keys)) == 1
 
 
 def test_with_a_binding_store_neither_presentation_is_a_rejection() -> None:
