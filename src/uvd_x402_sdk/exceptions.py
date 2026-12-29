@@ -8,7 +8,7 @@ failure scenarios in the payment flow.
 import json
 import re
 from decimal import Decimal
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Iterator
 
 
 #: How much of the facilitator's response body a :class:`PaymentSettlementError`
@@ -30,6 +30,8 @@ def _bounded_body(body: Optional[str]) -> Optional[str]:
 
 class X402Error(Exception):
     """Base exception for all x402 SDK errors."""
+
+    requires_reconciliation: bool = False
 
     def __init__(
         self,
@@ -408,6 +410,51 @@ _REF_SUFFIX = re.compile(r"\s*\(ref: [^)]*\)\s*$")
 _TX_HASH_KEYS = ("txHash", "tx_hash", "transaction_hash")
 
 
+def _code_token(value: str) -> str:
+    return _REF_SUFFIX.sub("", value.strip()).strip().lower()
+
+
+def _facilitator_codes(body: Any) -> Iterator[str]:
+    """Only named code fields count, never a substring of a message."""
+    pending = [body]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            for field in ("error", "errorReason", "invalidReason", "code", "errorCode",
+                          "error_code", "reason", "status"):
+                value = item.get(field)
+                if isinstance(value, str) and value.strip():
+                    yield value
+            pending.extend(v for v in item.values() if isinstance(v, (dict, list)))
+
+
+def _facilitator_code(body: Any, primary: str = "error") -> Optional[str]:
+    """Keep the wire spelling for diagnostics. A possible payment takes priority."""
+    first = None
+    if isinstance(body, dict):
+        value = body.get(primary)
+        if isinstance(value, str) and value.strip():
+            first = value
+    for code in _facilitator_codes(body):
+        if _code_token(code) in SETTLE_MAY_HAVE_SENT_ERRORS:
+            return code
+        if first is None:
+            first = code
+    return first
+
+
+def _reported_uncertainty(body: Any) -> bool:
+    codes = (_code_token(code) for code in _facilitator_codes(body))
+    return any(code in SETTLE_MAY_HAVE_SENT_ERRORS or code == "forward_unconfirmed" for code in codes)
+
+
+def _requires_reconciliation(body: Any) -> bool:
+    """Additional evidence can veto a retry, never grant one."""
+    return body_tx_hash(body) is not None or _reported_uncertainty(body)
+
+
 def body_tx_hash(body: Any) -> Optional[str]:
     """Return the transaction hash carried in a facilitator response body, if any.
 
@@ -635,7 +682,19 @@ class FacilitatorError(X402Error):
         operation: Optional[str] = None,
     ) -> None:
         fields = parse_facilitator_error_body(response_body)
+        # Compute the original decision with the exact HTTP error. Aliases
+        # and suffixes must never qualify a request for a poll or a refusal.
         retryable = self._retryable_verdict(status_code, fields)
+        self._http_error = fields["error_code"]
+        try:
+            body = json.loads(response_body) if response_body else None
+        except (ValueError, TypeError):
+            body = None
+        self._reported_uncertainty = _reported_uncertainty(body)
+        self.requires_reconciliation = fields["transaction"] is not None or self._reported_uncertainty
+        if self.requires_reconciliation:
+            retryable = False
+        diagnostic = _facilitator_code(body) or self._http_error
         details: Dict[str, Any] = {
             "statusCode": status_code,
             "response": response_body,
@@ -655,10 +714,11 @@ class FacilitatorError(X402Error):
         for key, detail_key in (
             ("transaction", "transaction"),
             ("payment_id", "paymentId"),
-            ("error_code", "errorCode"),
         ):
             if fields[key] is not None:
                 details[detail_key] = fields[key]
+        if diagnostic is not None:
+            details["errorCode"] = diagnostic
         super().__init__(
             message=message,
             code="FACILITATOR_ERROR",
@@ -678,10 +738,12 @@ class FacilitatorError(X402Error):
         self.retryable = retryable
         self.transaction = fields["transaction"]
         self.payment_id = fields["payment_id"]
-        self.error_code = fields["error_code"]
+        self.error_code = diagnostic
         self.safe_to_retry = self._safe_to_retry_verdict(
             status_code, fields, reason, self.receipt
         )
+        if self.requires_reconciliation:
+            self.safe_to_retry = False
 
 
 #: ``reason`` of :class:`StackKeyRedirectError`.

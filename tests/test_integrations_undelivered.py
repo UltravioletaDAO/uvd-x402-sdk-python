@@ -391,9 +391,9 @@ def test_the_mapping_itself_first_match_wins():
 
     assert status(409, {"error": "authorization_already_settled"}) == 409
     assert status(409, {"error": "authorization_in_flight"}) == 503
-    # A hash on a transient answer is the in-flight settle's: resend it (0.89.0).
+    # A transaction prevents an automatic resend even on a 202 in progress.
     assert status(202, {"error": "settlement_in_progress", "retryable": True,
-                        "transaction": TX}) == 503
+                        "transaction": TX}) == 500
     assert status(502, {"error": "nonce already used", "transaction": TX}) == 500
     assert status(502, {"error": "nonce already used"}) == 409
     assert status(503, {"error": "receipt_store_unavailable", "retryable": True}) == 503

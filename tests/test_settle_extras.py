@@ -589,12 +589,12 @@ class TestTrySettlePaymentResult:
         assert result["safe_to_retry"] is expected
         assert result["proof_of_payment"] is None
 
-    def test_a_settlement_error_has_none(self) -> None:
+    def test_a_settlement_error_with_transaction_is_unsafe_to_retry(self) -> None:
         answer = recorded("settle_mined_reverted")
         result = try_settle(answer)
         assert result["success"] is False
         assert result["tx_hash"] == json.loads(answer["body"])["transaction"]
-        assert result["safe_to_retry"] is None
+        assert result["safe_to_retry"] is False
 
 
 # ── The default USD amount is converted in Decimal ──────────────────────────

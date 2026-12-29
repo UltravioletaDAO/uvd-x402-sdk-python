@@ -136,18 +136,17 @@ CASES: dict[str, Case] = {
     # A settle 5xx the facilitator said not to resend: may come after the
     # broadcast. /verify alone never moves money.
     "502 settlement_unconfirmed without a hash": Case(
-        lambda: facilitator(502, {"error": "settlement_unconfirmed", "retryable": False}), U, R
+        lambda: facilitator(502, {"error": "settlement_unconfirmed", "retryable": False}), U, U
     ),
     "502 broadcast_uncertain without a hash": Case(
-        lambda: facilitator(502, {"error": "broadcast_uncertain", "retryable": False}), U, R
+        lambda: facilitator(502, {"error": "broadcast_uncertain", "retryable": False}), U, U
     ),
     "500 retryable false": Case(
         lambda: facilitator(500, {"error": "internal_error", "retryable": False}), U, R
     ),
-    # Up to x402-rs 2.39.5 these carried no `retryable: false`: transient, as
-    # the integrations answer them today (503, the same credential).
+    # A possible broadcast vetoes a retry even without an explicit flag.
     "502 broadcast_uncertain, no retryable": Case(
-        lambda: facilitator(502, {"error": "broadcast_uncertain"}), T, T
+        lambda: facilitator(502, {"error": "broadcast_uncertain"}), U, U
     ),
     # A settle 4xx after /verify accepted the same payload.
     "400 contract_call_failed (ref) on settle": Case(
@@ -471,7 +470,7 @@ HTTP_CASES: dict[str, HttpCase] = {
     "500 retryable false": HttpCase(
         VERIFIED, (500, {"error": "internal_error", "retryable": False}, {}), 500, U),
     "502 broadcast_uncertain, no retryable": HttpCase(
-        VERIFIED, (502, {"error": "broadcast_uncertain"}, {}), 503, T),
+        VERIFIED, (502, {"error": "broadcast_uncertain"}, {}), 500, U),
     "400 contract_call_failed (ref) on settle": HttpCase(
         VERIFIED, (400, {"error": "contract_call_failed (ref: x)"}, {}), 500, U),
     "400 contract_call_failed (ref) on verify": HttpCase(

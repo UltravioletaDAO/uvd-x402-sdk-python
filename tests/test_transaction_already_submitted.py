@@ -30,7 +30,6 @@ from tests.test_integrations_replay import PRICE
 from tests.test_integrations_undelivered import VERIFIED, Answer, scripted  # noqa: F401
 from uvd_x402_sdk import (
     PAYMENT_REJECTED,
-    PAYMENT_TRANSIENT,
     PAYMENT_UNCONFIRMED,
     X402Client,
     payment_failure_verdict,
@@ -38,7 +37,6 @@ from uvd_x402_sdk import (
 )
 from uvd_x402_sdk.bindings import InMemoryBindingStore, process_payment_bound
 from uvd_x402_sdk.exceptions import FacilitatorError, PaymentSettlementError, X402Error
-from uvd_x402_sdk.exceptions import TimeoutError as X402TimeoutError
 
 CODE = "transaction_already_submitted"
 
@@ -57,16 +55,16 @@ def _http(status: int, code: str = CODE) -> Answer:
 
 
 #: The answers of a ``/settle`` that carry the code, and how many settles the
-#: client sends for each with ``retry=True``: only a 5xx is sent again.
+#: client sends for each with ``retry=True``: the code itself rules out a resend.
 SETTLE_ANSWERS: dict[str, tuple[Answer, int]] = {
     "200 success:false": (_not_settled(CODE), 1),
     "200 isValid:false": (_not_valid(CODE), 1),
     "400": (_http(400), 1),
     "403": (_http(403), 1),
     "409": (_http(409), 1),
-    "500": (_http(500), 3),
-    "502": (_http(502), 3),
-    "503": (_http(503), 3),
+    "500": (_http(500), 1),
+    "502": (_http(502), 1),
+    "503": (_http(503), 1),
 }
 
 
@@ -232,16 +230,13 @@ def test_the_retry_that_meets_it_does_not_turn_the_payment_into_a_rejection(firs
 
 
 def test_a_timeout_whose_check_meets_it_never_asks_for_a_new_payment() -> None:
-    """The resend after a timeout reads only a success or a payment in flight,
-    so the timeout stands: the same payment later, not another one."""
     client, keys = _facilitator(httpx.ReadTimeout, _not_settled(CODE))
     payload = client.extract_payload(x_payment())
 
     exc = _raised(lambda: client.settle_payment(payload, PRICE))
 
-    assert isinstance(exc, X402TimeoutError) and len(keys) == 2
-    verdict = payment_failure_verdict(exc)
-    assert verdict.kind == PAYMENT_TRANSIENT and not verdict.may_ask_new_payment
+    _assert_unconfirmed(exc)
+    assert len(keys) == 2
 
 
 def test_a_timeout_then_a_retry_that_meets_it_is_unconfirmed() -> None:
@@ -251,7 +246,7 @@ def test_a_timeout_then_a_retry_that_meets_it_is_unconfirmed() -> None:
 
     _assert_unconfirmed(_raised(lambda: client.settle_payment(payload, PRICE, retry=True)))
 
-    assert len(keys) == 3 and len(set(keys)) == 1
+    assert len(keys) == 2 and len(set(keys)) == 1
 
 
 def test_with_a_binding_store_neither_presentation_is_a_rejection() -> None:
@@ -271,7 +266,7 @@ def test_with_a_binding_store_neither_presentation_is_a_rejection() -> None:
 
 
 @pytest.mark.parametrize("retry", [False, True], ids=["retry=False", "retry=True"])
-def test_without_its_entry_the_seller_asks_for_another_payment(
+def test_without_its_entry_the_broadcast_guard_still_applies(
     scripted, monkeypatch, retry: bool  # noqa: F811
 ) -> None:
     codes = client_module._SPENT_NONCE_CODES
@@ -281,8 +276,10 @@ def test_without_its_entry_the_seller_asks_for_another_payment(
 
     exc = _settle(scripted(settle=_not_settled(CODE)).url, retry)
 
-    assert payment_failure_verdict(exc).may_ask_new_payment
-    assert client_module._undelivered_response(exc) is None
+    assert spent_nonce_evidence(exc) is None
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED
+    answer = client_module._undelivered_response(exc)
+    assert answer and answer[0] == 500
 
 
 def test_without_its_entry_safe_to_retry_says_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
