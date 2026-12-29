@@ -8,7 +8,7 @@ failure scenarios in the payment flow.
 import json
 import re
 from decimal import Decimal
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Iterator
 
 
 #: How much of the facilitator's response body a :class:`PaymentSettlementError`
@@ -394,12 +394,7 @@ _UNCONFIRMED_SETTLE_CODES = frozenset(
         "receipt_response_unreadable",
     }
 )
-SETTLE_MAY_HAVE_SENT_ERRORS = _UNCONFIRMED_SETTLE_CODES | frozenset(
-    {
-        "idempotency_cache_corrupt",
-        "transaction_already_submitted",
-    }
-)
+
 
 #: The `` (ref: <uuid>)`` x402-rs appends to an opaque ``error`` token.
 _REF_SUFFIX = re.compile(r"\s*\(ref: [^)]*\)\s*$")
@@ -422,45 +417,51 @@ def _code_token(value: Any) -> str:
 #: Codes with which a facilitator says "this authorization was already used",
 #: compared NORMALISED (lowercase, separators stripped) against the values of
 #: code-bearing fields, never against free text.
-_SPENT_NONCE_CODES = frozenset(
+_SPENT_NONCE_ERRORS = frozenset(
     {
-        "nonceused",
-        "noncealreadyused",
-        "noncespent",
-        "nonceconsumed",
-        "alreadyused",
-        "alreadysettled",
-        "alreadyprocessed",
-        "duplicatenonce",
-        "duplicatepayment",
-        "authorizationused",
-        "authorizationalreadyused",
+        "nonce_used",
+        "nonce_already_used",
+        "nonce_spent",
+        "nonce_consumed",
+        "already_used",
+        "already_settled",
+        "already_processed",
+        "duplicate_nonce",
+        "duplicate_payment",
+        "authorization_used",
+        "authorization_already_used",
         # Not a nonce code, and here on purpose: x402-rs caches only a
         # SUCCESSFUL settle under an Idempotency-Key, so a conflict means a
         # settle under that key already succeeded with another body. Under the
         # key derive_idempotency_key() sends, that is this authorization.
-        "idempotencykeyconflict",
+        "idempotency_key_conflict",
         # Same reasoning: x402-rs answers `503 idempotency_cache_corrupt` only
         # when the record under this key carries the SAME body hash -- a settle
         # of this exact request that succeeded -- and cannot be parsed back.
-        "idempotencycachecorrupt",
+        "idempotency_cache_corrupt",
         # The receipt rail (x402-rs 2.39.0) on an authorization it already
         # admitted, resent without the binding that admitted it: settled, or
         # admitted for another purchase. Neither is a rejection. Its third
         # answer, `authorization_in_flight`, is not here: the outcome is not
         # final, and is_transient_error() reads it (503, the same request later).
-        "authorizationalreadysettled",
-        "receiptrequestconflict",
+        "authorization_already_settled",
+        "receipt_request_conflict",
         # The signed transaction was already taken by another settle, in flight
         # or settled. The answer names no transaction, so nothing else in it
         # says that the payment may have moved.
-        "transactionalreadysubmitted",
+        "transaction_already_submitted",
     }
 )
 
 
 def _normalised_code(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.lower())
+
+
+# Any code that can win the spent-authorization verdict must also veto a
+# retry, even if another field independently reports a possible broadcast.
+_SPENT_NONCE_CODES = frozenset(_normalised_code(code) for code in _SPENT_NONCE_ERRORS)
+SETTLE_MAY_HAVE_SENT_ERRORS = _UNCONFIRMED_SETTLE_CODES | _SPENT_NONCE_ERRORS
 
 
 def _may_have_sent(code: str) -> bool:
@@ -480,19 +481,43 @@ def _may_have_sent(code: str) -> bool:
 _CODE_FIELDS = ("error", "errorReason", "invalidReason")
 
 
-def _facilitator_code(body: Dict[str, Any], primary: str = "error") -> Optional[str]:
-    """Read the original code, preferring payment evidence across fields."""
-    first: Optional[str] = None
+def _error_codes(body: Dict[str, Any], primary: str) -> Iterator[str]:
+    """Read string fields and explicit HTTP code keys, never container text."""
     for field in dict.fromkeys((primary, *_CODE_FIELDS)):
         value = body.get(field)
+        if isinstance(value, str):
+            yield value
+        elif primary == "error" and isinstance(value, (dict, list)):
+            # HTTP errors may wrap a code in an object or a list. An echoed
+            # reason or an unlabelled string in a list is not a code.
+            pending: List[Any] = [value]
+            while pending:
+                item = pending.pop()
+                if isinstance(item, list):
+                    pending.extend(item)
+                elif isinstance(item, dict):
+                    for key in ("code", "errorCode", "error_code"):
+                        code = item.get(key)
+                        if isinstance(code, str) and _may_have_sent(_code_token(code)):
+                            yield code
+                    pending.extend(v for v in item.values() if isinstance(v, (list, dict)))
+
+
+def _facilitator_code(body: Dict[str, Any], primary: str = "error") -> Optional[str]:
+    """Preserve the raw code and prefer prior use, then an uncertain broadcast."""
+    first: Optional[str] = None
+    uncertain: Optional[str] = None
+    for value in _error_codes(body, primary):
         token = _code_token(value)
         if not token:
             continue
         if _normalised_code(token) in _SPENT_NONCE_CODES:
-            return str(value)
+            return value
+        if token.lower() in _UNCONFIRMED_SETTLE_CODES:
+            uncertain = value
         if first is None or _may_have_sent(token):
-            first = str(value)
-    return first
+            first = value
+    return uncertain or first
 
 
 def body_tx_hash(body: Any) -> Optional[str]:

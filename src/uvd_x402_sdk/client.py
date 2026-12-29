@@ -558,7 +558,7 @@ def is_transient_error(exc: Exception, *, anti_double_settle: bool = True) -> bo
     * ``X402TimeoutError`` -> transient. The facilitator is idempotent per
       EIP-3009 nonce; re-presenting the same credential is safe.
     * ``FacilitatorError`` with ``status_code`` None (wrapped transport
-      error), 429, or >=500 -> transient — EXCEPT a 5xx whose body already
+      error), 429 without an uncertain broadcast code, or >=500 -> transient — EXCEPT a 5xx whose body already
       carries a transaction hash when ``anti_double_settle`` is True (the
       default): the facilitator can fail AFTER broadcasting, and treating
       that as retryable risks a double-settle. That guard lived only in the
@@ -595,7 +595,8 @@ def is_transient_error(exc: Exception, *, anti_double_settle: bool = True) -> bo
         if exc.status_code is None:
             return True
         if exc.status_code == 429:
-            return True
+            # A rate limit can accompany a report of an earlier broadcast.
+            return _payment_token(exc).lower() not in _UNCONFIRMED_SETTLE_CODES
         if exc.status_code >= 500:
             if not anti_double_settle:
                 # Same verdict with the hash signal disarmed: an explicit
@@ -766,6 +767,13 @@ def _payment_token(exc: BaseException) -> str:
     if isinstance(exc, (PaymentSettlementError, PaymentVerificationError)):
         return _code_token(exc.error_reason)
     return ""
+
+
+def _verify_reported_broadcast(exc: X402Error) -> bool:
+    """A verify verdict or client error can report a prior broadcast."""
+    if isinstance(exc, FacilitatorError) and not 400 <= (exc.status_code or 0) < 500:
+        return False
+    return _payment_token(exc).lower() in _UNCONFIRMED_SETTLE_CODES
 
 
 def admitted_authorization_code(exc: Exception) -> Optional[str]:
@@ -1202,7 +1210,9 @@ def _failure_answer(
         return PAYMENT_TRANSIENT, (503, body, _with_receipt(headers, exc))
     settled = settle_attempted or getattr(exc, "operation", None) == "settle"
     token = _payment_token(exc).lower()
-    if settled and (token in _UNCONFIRMED_SETTLE_CODES or token == SETTLEMENT_IN_PROGRESS):
+    if _verify_reported_broadcast(exc) or (
+        settled and (token in _UNCONFIRMED_SETTLE_CODES or token == SETTLEMENT_IN_PROGRESS)
+    ):
         return PAYMENT_UNCONFIRMED, _may_have_settled_response(exc, None)
     if settled and isinstance(exc, FacilitatorError) and (
         (exc.status_code or 0) >= 500 or _settle_refused_after_verify(exc)
@@ -1320,6 +1330,8 @@ def _kind_without_answer(exc: BaseException, settle_attempted: bool) -> tuple[st
         return PAYMENT_UNCONFIRMED, None
     if probe(lambda: is_transient_error(exc)):
         return PAYMENT_TRANSIENT, None
+    if probe(lambda: _verify_reported_broadcast(exc)):
+        return PAYMENT_UNCONFIRMED, None
     if settle_attempted or probe(lambda: getattr(exc, "operation", None)) == "settle":
         return PAYMENT_UNCONFIRMED, None
     if probe(lambda: _receipt_undecided(exc)):
@@ -2295,7 +2307,7 @@ class X402Client:
                 )
 
             data = response.json()
-            if isinstance(data, dict) and not data.get("isValid"):
+            if isinstance(data, dict) and data.get("isValid") is not True:
                 data["invalidReason"] = _facilitator_code(data, "invalidReason")
             verify_response = VerifyResponse(**data)
             verify_response.idempotency_key = binding.key
@@ -2637,7 +2649,7 @@ class X402Client:
                     error_reason=rejected.invalidReason,
                     response_body=_response_text(response),
                 )
-            if isinstance(data, dict) and not data.get("success"):
+            if isinstance(data, dict) and data.get("success") is not True:
                 data["errorReason"] = _facilitator_code(data, "errorReason")
             settle_response = SettleResponse(**data)
             settle_response.idempotent_replayed = _response_replayed(response)

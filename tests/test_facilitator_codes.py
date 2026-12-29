@@ -12,6 +12,7 @@ from uvd_x402_sdk.client import (
     PAYMENT_REJECTED,
     PAYMENT_TRANSIENT,
     PAYMENT_UNCONFIRMED,
+    _undelivered_response,
     payment_failure_verdict,
     spent_nonce_evidence,
 )
@@ -229,3 +230,187 @@ def test_settle_status(field: str) -> None:
     with pytest.raises(PaymentSettlementError) as caught:
         client.settle_payment(evm_payload(), Decimal("0.01"))
     assert payment_failure_verdict(caught.value).kind == PAYMENT_TRANSIENT
+
+
+@pytest.mark.parametrize("field", ["code", "errorCode", "error_code"])
+@pytest.mark.parametrize("as_list", [False, True])
+@pytest.mark.parametrize("suffix", ["", REF])
+@pytest.mark.parametrize("code", [CODE, "idempotency_key_conflict"])
+def test_nested_http_code(field: str, as_list: bool, suffix: str, code: str) -> None:
+    detail = {field: code + suffix}
+    body = {"error": [detail] if as_list else detail}
+    client = client_for(Facilitator({"status": 403, "body": json.dumps(body)}))
+    with pytest.raises(FacilitatorError) as caught:
+        client.settle_payment(evm_payload(), Decimal("0.01"))
+    exc = caught.value
+    assert exc.error_code == code + suffix
+    assert spent_nonce_evidence(exc) == "structured"
+    verdict = payment_failure_verdict(exc)
+    assert verdict.kind == PAYMENT_UNCONFIRMED
+    assert verdict.may_ask_new_payment is False
+    answer = _undelivered_response(exc)
+    assert answer and answer[0] == 409
+    assert answer[1]["reason"] == code + suffix
+    assert answer[1]["safeToReplay"] is False
+
+
+@pytest.mark.parametrize("value", [None, 0, False, {}, [CODE], "", " ", "future_token"])
+def test_nested_code_type(value: Any) -> None:
+    exc = FacilitatorError("x", 403, json.dumps({"error": [{"code": value}]}))
+    assert exc.error_code is None
+    assert spent_nonce_evidence(exc) is None
+    assert payment_failure_verdict(exc).kind == PAYMENT_REJECTED
+
+
+@pytest.mark.parametrize("suffix", ["", REF])
+@pytest.mark.parametrize("field", ["error", "errorReason", "invalidReason"])
+@pytest.mark.parametrize("other", ["broadcast_uncertain", CODE, "future_token"])
+def test_mixed_writer_codes(field: str, other: str, suffix: str) -> None:
+    body = {
+        "error": other + suffix,
+        "errorReason": other + suffix,
+        "reason": "holder_unknown",
+        "safeToRetry": True,
+    }
+    body[field] = "idempotency_key_conflict" + suffix
+    answer = {"status": 502, "body": json.dumps(body)}
+    client = client_for(Facilitator(answer, answer))
+    with pytest.raises(FacilitatorError) as caught:
+        client.settle_payment(evm_payload(), Decimal("0.01"))
+    assert caught.value.safe_to_retry is False
+    result = client.try_settle_payment(evm_payload(), Decimal("0.01"))
+    assert result["safe_to_retry"] is False
+    verdict = payment_failure_verdict(caught.value)
+    assert verdict.kind == PAYMENT_UNCONFIRMED
+    assert verdict.may_ask_new_payment is False
+    response = _undelivered_response(caught.value)
+    assert response and response[0] == 409
+    assert response[1]["safeToReplay"] is False
+
+
+@pytest.mark.parametrize("suffix", ["", REF])
+@pytest.mark.parametrize("field", ["error", "errorReason", "invalidReason"])
+@pytest.mark.parametrize("status", [200, 400, 403, 429])
+@pytest.mark.parametrize("code", [
+    "settlement_unconfirmed", "broadcast_uncertain", "receipt_pending",
+    "receipt_response_unreadable", "future_token",
+])
+def test_verify_outcome(code: str, status: int, field: str, suffix: str) -> None:
+    body = {"isValid": False, field: code + suffix}
+    client = client_for(Facilitator({"status": status, "body": json.dumps(body)}))
+    with pytest.raises((PaymentVerificationError, FacilitatorError)) as caught:
+        client.verify_payment(evm_payload(), Decimal("0.01"))
+    exc = caught.value
+    verdict = payment_failure_verdict(exc)
+    response = _undelivered_response(exc)
+    if code == "future_token" and status == 429:
+        assert verdict.kind == PAYMENT_TRANSIENT
+        assert verdict.may_ask_new_payment is False
+        assert response and response[0] == 503
+    elif code == "future_token":
+        assert verdict.kind == PAYMENT_REJECTED
+        assert verdict.may_ask_new_payment is True
+        assert response is None
+    else:
+        assert verdict.kind == PAYMENT_UNCONFIRMED
+        assert verdict.may_ask_new_payment is False
+        assert response and response[0] == 500
+        assert response[1]["safeToReplay"] is False
+        assert response[1]["retryable"] is False
+
+
+def test_verify_without_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    def unreadable() -> dict[str, Any]:
+        raise ValueError("unreadable")
+
+    exc = FacilitatorError("x", 403, json.dumps({"error": "receipt_pending"}), operation="verify")
+    monkeypatch.setattr(exc, "to_dict", unreadable)
+    verdict = payment_failure_verdict(exc)
+    assert verdict.body is None
+    assert verdict.kind == PAYMENT_UNCONFIRMED
+    assert verdict.may_ask_new_payment is False
+
+
+@pytest.mark.parametrize("other", ["nonce_used", "duplicate_payment", "already_processed"])
+def test_retry_across_fields(other: str) -> None:
+    body = {"error": other, "invalidReason": "receipt_pending", "safeToRetry": True}
+    exc = FacilitatorError("x", 502, json.dumps(body))
+    assert exc.safe_to_retry is False
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED
+
+
+@pytest.mark.parametrize("suffix", ["", REF])
+def test_key_conflict_retry(suffix: str) -> None:
+    body = {"errorReason": "idempotency_key_conflict" + suffix, "safeToRetry": True}
+    exc = FacilitatorError("x", 502, json.dumps(body))
+    assert exc.safe_to_retry is False
+
+
+@pytest.mark.parametrize("value", [{"code": CODE}, [{"errorCode": "idempotency_key_conflict"}]])
+def test_nested_retry(value: Any) -> None:
+    body = {"error": value, "invalidReason": "unknown", "safeToRetry": True}
+    answer = {"status": 502, "body": json.dumps(body)}
+    client = client_for(Facilitator(answer, answer))
+    with pytest.raises(FacilitatorError) as caught:
+        client.settle_payment(evm_payload(), Decimal("0.01"))
+    assert caught.value.safe_to_retry is False
+    assert client.try_settle_payment(evm_payload(), Decimal("0.01"))["safe_to_retry"] is False
+
+
+@pytest.mark.parametrize("other", ["settlement_in_progress", "authorization_in_flight"])
+@pytest.mark.parametrize("field", ["error", "errorReason", "invalidReason"])
+def test_verify_mixed_outcome(other: str, field: str) -> None:
+    body = {"error": other, "errorReason": other}
+    body[field] = "receipt_pending" + REF
+    exc = FacilitatorError("x", 403, json.dumps(body), operation="verify")
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED
+    response = _undelivered_response(exc)
+    assert response and response[0] == 500
+
+
+@pytest.mark.parametrize("flag", ["isValid", "success"])
+def test_boolean_string(flag: str) -> None:
+    body = {flag: "false", "error": "broadcast_uncertain"}
+    client = client_for(Facilitator({"status": 200, "body": json.dumps(body)}))
+    call = client.verify_payment if flag == "isValid" else client.settle_payment
+    with pytest.raises((PaymentVerificationError, PaymentSettlementError)) as caught:
+        call(evm_payload(), Decimal("0.01"))
+    assert payment_failure_verdict(caught.value).kind == PAYMENT_UNCONFIRMED
+
+
+@pytest.mark.parametrize("value", [
+    {"error": CODE}, {"reason": CODE}, {"status": CODE}, [{"message": CODE}],
+    {"code": "0x" + CODE}, {"errorCode": "0X" + CODE}, {"code": "α" + CODE + "x"},
+])
+def test_nested_diagnostics(value: Any) -> None:
+    exc = FacilitatorError("x", 403, json.dumps({"error": value}))
+    assert exc.error_code is None
+    assert spent_nonce_evidence(exc) is None
+    assert _undelivered_response(exc) is None
+
+
+def test_nested_detail() -> None:
+    raw = "  " + CODE.upper() + REF
+    body = {"error": {"details": [[{"code": raw}]]}, "errorReason": "receipt_pending"}
+    exc = FacilitatorError("x", 403, json.dumps(body))
+    assert spent_nonce_evidence(exc) == "structured"
+    response = _undelivered_response(exc)
+    assert response and response[0] == 409 and response[1]["reason"] == raw
+
+
+def test_nested_verify_outcome() -> None:
+    body = {"error": [{"code": "receipt_pending" + REF}]}
+    exc = FacilitatorError("x", 403, json.dumps(body), operation="verify")
+    assert payment_failure_verdict(exc).kind == PAYMENT_UNCONFIRMED
+    response = _undelivered_response(exc)
+    assert response and response[0] == 500
+
+
+@pytest.mark.parametrize("field", ["error", "errorReason", "invalidReason"])
+def test_verdict_field_type(field: str) -> None:
+    body = {"isValid": False, field: {"code": CODE}}
+    client = client_for(Facilitator({"status": 200, "body": json.dumps(body)}))
+    with pytest.raises(PaymentVerificationError) as caught:
+        client.verify_payment(evm_payload(), Decimal("0.01"))
+    assert caught.value.error_reason is None
+    assert payment_failure_verdict(caught.value).kind == PAYMENT_REJECTED
