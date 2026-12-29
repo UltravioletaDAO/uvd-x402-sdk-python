@@ -1641,11 +1641,6 @@ What the facilitator does with the key:
   key can get `202 settlement_in_progress`: the payment was admitted and is moving. The fallback asks
   again for up to `SETTLE_IN_FLIGHT_POLL_SECONDS` (30), and the same request ends in its settle.
   Past that it raises the `202` itself (transient, with the pending receipt), never a timeout.
-- **The answer to that resend is read as a direct settle's.** When it is final and names a payment
-  that may be in (a recognized code such as `transaction_already_submitted`, a `transaction`, the
-  writer's `forward_unconfirmed`), the call raises it. A refusal that names none, an unknown code
-  included, leaves the timeout: the same `X-PAYMENT` later. With `retry=True` the same holds for a
-  refusal that follows any attempt without a verdict, unless its receipt says `rejected`.
 - **What it does not catch:** a buyer who signs a *new* authorization for the same purchase. That is
   another payment.
 

@@ -4,12 +4,7 @@
 
 ## [0.118.2] - 2026-12-29
 
-- The settle code is read from every field and form the facilitator uses.
-- The answer to a settle's resend after a timeout is read as a direct settle's. With `retry=False`, a refusal that names no payment still ends in `TimeoutError`.
-- With `retry=True`, a refusal that follows an attempt without a verdict no longer replaces that attempt's error.
-- A `200` refusal whose `errorReason` / `invalidReason` is not text reads as unconfirmed.
-- A `5xx` with `reason: forward_unconfirmed` reads `retryable` false with or without `retryable: false` in the body. `forward_failed` is unchanged.
-- `query_escrow_state()` raises `RuntimeError` for a `200` that reports a refusal without a code.
+- The SDK reads facilitator payment codes with a reference suffix and across error fields. A transaction or evidence of a submitted payment stops automatic settlement retries.
 
 ## [0.118.1] - 2026-12-26
 

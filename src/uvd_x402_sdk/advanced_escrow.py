@@ -1029,8 +1029,7 @@ class AdvancedEscrowClient:
                 )
             else:
                 return AuthorizationResult(
-                    success=False,
-                    error=_facilitator_code(result, "errorReason") or result.get("errorReason"),
+                    success=False, error=_facilitator_code(result, "errorReason") or result.get("errorReason")
                 )
         except Exception as e:
             return AuthorizationResult(success=False, error=str(e))
@@ -1257,6 +1256,8 @@ class AdvancedEscrowClient:
                     success=False,
                     error=(
                         _facilitator_code(result, "errorReason")
+                        or result.get("errorReason")
+                        or result.get("error")
                         or f"{action} refused with no reason "
                         f"(HTTP {response.status_code}, body keys: "
                         f"{sorted(result.keys())})"
@@ -1401,28 +1402,11 @@ class AdvancedEscrowClient:
             **self._stack_key_kwargs(),
         )
         refuse_redirect(response, "escrow_state")
-        try:
-            result = response.json()
-        except ValueError:
-            if response.is_success:
-                raise
-            result = None
+        result = response.json()
 
-        code = _facilitator_code(result, "errorReason") if isinstance(result, dict) else None
-        if code or not response.is_success:
-            detail = code or f"HTTP {response.status_code}"
-            raise RuntimeError(f"Escrow state query failed: {detail}")
-        if not isinstance(result, dict):
-            raise TypeError("Escrow state response must be a JSON object")
-        # A state has no `success` and no error. A null one is an absent field.
-        if (
-            result.get("success") not in (None, True)
-            or result.get("error")
-            or result.get("errorReason")
-        ):
+        if "error" in result or "errorReason" in result:
             raise RuntimeError(
-                f"Escrow state query failed: refused with no error code "
-                f"(HTTP {response.status_code}, body keys: {sorted(result)})"
+                f"Escrow state query failed: {_facilitator_code(result, 'errorReason')}"
             )
 
         return result

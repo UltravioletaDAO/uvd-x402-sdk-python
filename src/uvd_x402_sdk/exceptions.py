@@ -8,7 +8,7 @@ failure scenarios in the payment flow.
 import json
 import re
 from decimal import Decimal
-from typing import Optional, List, Dict, Any, Iterator, Union
+from typing import Optional, List, Dict, Any, Iterator
 
 
 #: How much of the facilitator's response body a :class:`PaymentSettlementError`
@@ -31,9 +31,7 @@ def _bounded_body(body: Optional[str]) -> Optional[str]:
 class X402Error(Exception):
     """Base exception for all x402 SDK errors."""
 
-    #: The facilitator refused with a reason that is not text. Set by the reader
-    #: of the answer, which has the whole body: ``response_body`` is cut.
-    _reason_unreadable: bool = False
+    requires_reconciliation: bool = False
 
     def __init__(
         self,
@@ -294,17 +292,6 @@ WRITE_NOT_ATTEMPTED_REASONS = frozenset(
 #: produced five duplicate agents.
 WRITE_AMBIGUOUS_REASONS = frozenset({"forward_failed", "forward_unconfirmed"})
 
-
-def _write_was_received(reason: Any) -> bool:
-    """``forward_unconfirmed``: the lease holder has the write, so nothing
-    re-sends it on its own, whether or not the body adds ``retryable: false``.
-
-    ``forward_failed`` is not this: ambiguous for the caller, and its ``503`` +
-    ``Retry-After`` still invites the resend.
-    """
-    return _code_token(reason).lower() == "forward_unconfirmed"
-
-
 #: What the facilitator's receipt rail answers (x402-rs 2.39.0,
 #: ``docs/facilitator-receipts.md``, "Replays of an admitted authorization") when
 #: an authorization it already admitted comes back WITHOUT the purchase binding
@@ -401,15 +388,16 @@ def write_retry_is_safe(reason: Optional[str]) -> bool:
 #: settle of this same request under this key already SUCCEEDED and its cached
 #: answer cannot be read back. ``transaction_already_submitted``: this settle
 #: sent nothing, and another one that took the same signed transaction may have.
-_UNCONFIRMED_SETTLE_CODES = frozenset(
+SETTLE_MAY_HAVE_SENT_ERRORS = frozenset(
     {
         "settlement_unconfirmed",
         "broadcast_uncertain",
         "receipt_pending",
         "receipt_response_unreadable",
+        "idempotency_cache_corrupt",
+        "transaction_already_submitted",
     }
 )
-
 
 #: The `` (ref: <uuid>)`` x402-rs appends to an opaque ``error`` token.
 _REF_SUFFIX = re.compile(r"\s*\(ref: [^)]*\)\s*$")
@@ -422,130 +410,49 @@ _REF_SUFFIX = re.compile(r"\s*\(ref: [^)]*\)\s*$")
 _TX_HASH_KEYS = ("txHash", "tx_hash", "transaction_hash")
 
 
-def _code_token(value: Any) -> str:
-    """Compare the token while keeping the wire value for diagnostics."""
-    if not isinstance(value, str):
-        return ""
-    return _REF_SUFFIX.sub("", value.strip()).strip()
+def _code_token(value: str) -> str:
+    return _REF_SUFFIX.sub("", value.strip()).strip().lower()
 
 
-#: Codes with which a facilitator says "this authorization was already used",
-#: compared NORMALISED (lowercase, separators stripped) against the values of
-#: code-bearing fields, never against free text.
-_SPENT_NONCE_ERRORS = frozenset(
-    {
-        "nonce_used",
-        "nonce_already_used",
-        "nonce_spent",
-        "nonce_consumed",
-        "already_used",
-        "already_settled",
-        "already_processed",
-        "duplicate_nonce",
-        "duplicate_payment",
-        "authorization_used",
-        "authorization_already_used",
-        # Not a nonce code, and here on purpose: x402-rs caches only a
-        # SUCCESSFUL settle under an Idempotency-Key, so a conflict means a
-        # settle under that key already succeeded with another body. Under the
-        # key derive_idempotency_key() sends, that is this authorization.
-        "idempotency_key_conflict",
-        # Same reasoning: x402-rs answers `503 idempotency_cache_corrupt` only
-        # when the record under this key carries the SAME body hash -- a settle
-        # of this exact request that succeeded -- and cannot be parsed back.
-        "idempotency_cache_corrupt",
-        # The receipt rail (x402-rs 2.39.0) on an authorization it already
-        # admitted, resent without the binding that admitted it: settled, or
-        # admitted for another purchase. Neither is a rejection. Its third
-        # answer, `authorization_in_flight`, is not here: the outcome is not
-        # final, and is_transient_error() reads it (503, the same request later).
-        "authorization_already_settled",
-        "receipt_request_conflict",
-        # The signed transaction was already taken by another settle, in flight
-        # or settled. The answer names no transaction, so nothing else in it
-        # says that the payment may have moved.
-        "transaction_already_submitted",
-    }
-)
-
-
-def _normalised_code(value: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", value.lower())
-
-
-# Any code that can win the spent-authorization verdict must also veto a
-# retry, even if another field independently reports a possible broadcast.
-_SPENT_NONCE_CODES = frozenset(_normalised_code(code) for code in _SPENT_NONCE_ERRORS)
-SETTLE_MAY_HAVE_SENT_ERRORS = _UNCONFIRMED_SETTLE_CODES | _SPENT_NONCE_ERRORS
-
-
-def _may_have_sent(code: str) -> bool:
-    code = code.lower()
-    normalised = _normalised_code(code)
-    return (
-        code in SETTLE_MAY_HAVE_SENT_ERRORS
-        or (
-            normalised in _SPENT_NONCE_CODES
-            and any(normalised == _normalised_code(item) for item in SETTLE_MAY_HAVE_SENT_ERRORS)
-        )
-        or code in ADMITTED_AUTHORIZATION_CODES
-        or code == SETTLEMENT_IN_PROGRESS
-    )
-
-
-_CODE_FIELDS = ("error", "errorReason", "invalidReason")
-_HTTP_CODE_FIELDS = ("code", "errorCode", "error_code", "error", "reason", "status")
-
-
-def _nested_http_codes(container: Union[Dict[str, Any], List[Any]]) -> Iterator[str]:
-    """Only named text leaves carry codes inside HTTP containers."""
-    pending: List[Any] = [container]
+def _facilitator_codes(body: Any) -> Iterator[str]:
+    """Only named code fields count, never a substring of a message."""
+    pending = [body]
     while pending:
         item = pending.pop()
         if isinstance(item, list):
             pending.extend(item)
         elif isinstance(item, dict):
-            for key in _HTTP_CODE_FIELDS:
-                code = item.get(key)
-                if isinstance(code, str) and _may_have_sent(_code_token(code)):
-                    yield code
-            pending.extend(v for v in item.values() if isinstance(v, (list, dict)))
+            for field in ("error", "errorReason", "invalidReason", "code", "errorCode",
+                          "error_code", "reason", "status"):
+                value = item.get(field)
+                if isinstance(value, str) and value.strip():
+                    yield value
+            pending.extend(v for v in item.values() if isinstance(v, (dict, list)))
 
 
-def _error_codes(body: Union[Dict[str, Any], List[Any]], primary: str) -> Iterator[str]:
-    """Read verdict fields and recognized codes in HTTP error bodies."""
-    if isinstance(body, list):
-        yield from _nested_http_codes(body)
-        return
-    fields = dict.fromkeys((primary, *_CODE_FIELDS))
-    if primary == "error":
-        fields.update(dict.fromkeys(body))
-    for field in fields:
-        value = body.get(field)
-        if isinstance(value, str):
-            if field in _CODE_FIELDS or (
-                field in _HTTP_CODE_FIELDS and _may_have_sent(_code_token(value))
-            ):
-                yield value
-        elif primary == "error" and isinstance(value, (dict, list)):
-            yield from _nested_http_codes(value)
-
-
-def _facilitator_code(body: Union[Dict[str, Any], List[Any]], primary: str = "error") -> Optional[str]:
-    """Preserve the raw code and prefer prior use, then an uncertain broadcast."""
-    first: Optional[str] = None
-    uncertain: Optional[str] = None
-    for value in _error_codes(body, primary):
-        token = _code_token(value)
-        if not token:
-            continue
-        if _normalised_code(token) in _SPENT_NONCE_CODES:
-            return value
-        if token.lower() in _UNCONFIRMED_SETTLE_CODES:
-            uncertain = value
-        if first is None or _may_have_sent(token):
+def _facilitator_code(body: Any, primary: str = "error") -> Optional[str]:
+    """Keep the wire spelling for diagnostics. A possible payment takes priority."""
+    first = None
+    if isinstance(body, dict):
+        value = body.get(primary)
+        if isinstance(value, str) and value.strip():
             first = value
-    return uncertain or first
+    for code in _facilitator_codes(body):
+        if _code_token(code) in SETTLE_MAY_HAVE_SENT_ERRORS:
+            return code
+        if first is None:
+            first = code
+    return first
+
+
+def _reported_uncertainty(body: Any) -> bool:
+    codes = (_code_token(code) for code in _facilitator_codes(body))
+    return any(code in SETTLE_MAY_HAVE_SENT_ERRORS or code == "forward_unconfirmed" for code in codes)
+
+
+def _requires_reconciliation(body: Any) -> bool:
+    """Additional evidence can veto a retry, never grant one."""
+    return body_tx_hash(body) is not None or _reported_uncertainty(body)
 
 
 def body_tx_hash(body: Any) -> Optional[str]:
@@ -602,20 +509,18 @@ def parse_facilitator_error_body(response_body: Optional[str]) -> Dict[str, Any]
         parsed = json.loads(response_body)
     except (ValueError, TypeError):
         return empty
-    if isinstance(parsed, list):
-        empty["error_code"] = _facilitator_code(parsed)
-        return empty
     if not isinstance(parsed, dict):
         return empty
 
     payment_id = parsed.get("paymentId") or parsed.get("payment_id")
+    error_code = parsed.get("error")
     reason = parsed.get("reason")
     retryable = parsed.get("retryable")
     safe_to_retry = parsed.get("safeToRetry")
     return {
         "transaction": body_tx_hash(parsed),
         "payment_id": str(payment_id) if isinstance(payment_id, str) and payment_id else None,
-        "error_code": _facilitator_code(parsed),
+        "error_code": str(error_code) if isinstance(error_code, str) and error_code else None,
         "reason": reason if isinstance(reason, str) and reason else None,
         "retryable": retryable if isinstance(retryable, bool) else None,
         "safe_to_retry": safe_to_retry if isinstance(safe_to_retry, bool) else None,
@@ -705,14 +610,16 @@ class FacilitatorError(X402Error):
         "May be on chain" is read first and wins: a body that says both is
         treated as the one that can cost a second payment.
         """
-        token = _code_token(fields.get("error_code"))
+        token = _REF_SUFFIX.sub("", fields.get("error_code") or "")
         reason = reason if reason is not None else fields.get("reason")
         if (
             fields.get("retryable") is False
             or fields.get("transaction") is not None
             or getattr(receipt, "status", None) in ("pending", "unknown")
-            or _may_have_sent(token)
-            or _code_token(reason).lower() in WRITE_AMBIGUOUS_REASONS
+            or token in SETTLE_MAY_HAVE_SENT_ERRORS
+            or token in ADMITTED_AUTHORIZATION_CODES
+            or token == SETTLEMENT_IN_PROGRESS
+            or reason in WRITE_AMBIGUOUS_REASONS
         ):
             return False
         if status_code is None or status_code < 500:
@@ -737,9 +644,7 @@ class FacilitatorError(X402Error):
            called**. A hash in a FAILURE body means the facilitator got as far
            as BROADCASTING, so re-sending risks a double-settle. This is the
            general form of the rule and covers codes that do not exist yet;
-        3. a 5xx with a recognized code for a possible broadcast or admission,
-           or with the writer's ``reason`` for a write its holder received. This
-           covers responses with neither a hash nor a retry flag.
+        3. nothing else. An unreadable body leaves the status verdict standing.
 
         Two answers below 500 are transient by name: ``202
         settlement_in_progress``, the receipt rail's answer to a resend that
@@ -749,10 +654,9 @@ class FacilitatorError(X402Error):
         ``409 authorization_in_flight``, the same state for a resend without
         the binding (the same request later learns the outcome).
         """
-        token = _code_token(fields.get("error_code")).lower()
-        if status_code == 202 and token == SETTLEMENT_IN_PROGRESS:
+        if status_code == 202 and fields.get("error_code") == SETTLEMENT_IN_PROGRESS:
             return fields.get("retryable") is not False
-        if status_code == 409 and token == AUTHORIZATION_IN_FLIGHT:
+        if status_code == 409 and fields.get("error_code") == AUTHORIZATION_IN_FLIGHT:
             # Named, not read from the body: its `retryable: false` means "this
             # request never gets the success back", not "no verdict will come".
             # The same request later learns the outcome (the TypeScript SDK
@@ -764,10 +668,6 @@ class FacilitatorError(X402Error):
         if fields.get("retryable") is False:
             return False
         if fields.get("transaction") is not None:
-            return False
-        if status_code is not None and status_code >= 500 and (
-            _may_have_sent(token) or _write_was_received(fields.get("reason"))
-        ):
             return False
         return True
 
@@ -782,9 +682,19 @@ class FacilitatorError(X402Error):
         operation: Optional[str] = None,
     ) -> None:
         fields = parse_facilitator_error_body(response_body)
-        if reason is not None:
-            fields["reason"] = reason
+        # Compute the original decision with the exact HTTP error. Aliases
+        # and suffixes must never qualify a request for a poll or a refusal.
         retryable = self._retryable_verdict(status_code, fields)
+        self._http_error = fields["error_code"]
+        try:
+            body = json.loads(response_body) if response_body else None
+        except (ValueError, TypeError):
+            body = None
+        self._reported_uncertainty = _reported_uncertainty(body)
+        self.requires_reconciliation = fields["transaction"] is not None or self._reported_uncertainty
+        if self.requires_reconciliation:
+            retryable = False
+        diagnostic = _facilitator_code(body) or self._http_error
         details: Dict[str, Any] = {
             "statusCode": status_code,
             "response": response_body,
@@ -804,10 +714,11 @@ class FacilitatorError(X402Error):
         for key, detail_key in (
             ("transaction", "transaction"),
             ("payment_id", "paymentId"),
-            ("error_code", "errorCode"),
         ):
             if fields[key] is not None:
                 details[detail_key] = fields[key]
+        if diagnostic is not None:
+            details["errorCode"] = diagnostic
         super().__init__(
             message=message,
             code="FACILITATOR_ERROR",
@@ -827,10 +738,12 @@ class FacilitatorError(X402Error):
         self.retryable = retryable
         self.transaction = fields["transaction"]
         self.payment_id = fields["payment_id"]
-        self.error_code = fields["error_code"]
+        self.error_code = diagnostic
         self.safe_to_retry = self._safe_to_retry_verdict(
             status_code, fields, reason, self.receipt
         )
+        if self.requires_reconciliation:
+            self.safe_to_retry = False
 
 
 #: ``reason`` of :class:`StackKeyRedirectError`.

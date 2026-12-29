@@ -144,7 +144,7 @@ CASES: dict[str, Case] = {
     "500 retryable false": Case(
         lambda: facilitator(500, {"error": "internal_error", "retryable": False}), U, R
     ),
-    # Up to x402-rs 2.39.5 these carried no `retryable: false`.
+    # A possible broadcast vetoes a retry even without an explicit flag.
     "502 broadcast_uncertain, no retryable": Case(
         lambda: facilitator(502, {"error": "broadcast_uncertain"}), U, U
     ),
