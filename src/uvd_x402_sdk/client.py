@@ -51,9 +51,9 @@ from uvd_x402_sdk.exceptions import (
     PolicyRefusedError,
     StackKeyRedirectError,
     MAX_RETRY_AFTER_SECONDS,
-    _REF_SUFFIX,
     _facilitator_code,
     _requires_reconciliation,
+    _strip_reference_suffix,
     body_tx_hash,
     parse_facilitator_error_body,
     parse_retry_after,
@@ -785,7 +785,7 @@ def _spent_nonce_code_of(exc: X402Error) -> Optional[str]:
     except (ValueError, TypeError):
         body = None
     code = getattr(exc, "error_reason", None) or getattr(exc, "error_code", None)
-    if isinstance(code, str) and _normalised_code(_REF_SUFFIX.sub("", code)) in _SPENT_NONCE_CODES:
+    if isinstance(code, str) and _normalised_code(_strip_reference_suffix(code)) in _SPENT_NONCE_CODES:
         return code
     return _spent_nonce_code(exc.details) or _spent_nonce_code(body)
 
@@ -1038,7 +1038,7 @@ def _settle_refused_after_verify(exc: FacilitatorError) -> bool:
         return False
     if status == 403:
         return False
-    token = _REF_SUFFIX.sub("", exc._http_error or "")
+    token = _strip_reference_suffix(exc._http_error or "")
     if token in _SETTLE_REQUEST_REFUSALS or token.startswith(_SETTLE_REQUEST_REFUSAL_PREFIXES):
         return False
     return True

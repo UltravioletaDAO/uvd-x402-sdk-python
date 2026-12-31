@@ -62,6 +62,7 @@ Example:
     >>> print(state["capturableAmount"], state["refundableAmount"])
 """
 
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -541,7 +542,12 @@ class AuthorizationResult:
 
 @dataclass
 class TransactionResult:
-    """Result of an on-chain transaction."""
+    """Result of an on-chain transaction.
+
+    For a facilitator result, a hash with ``success=False`` means the
+    facilitator reports submitting a transaction. Check its on-chain receipt
+    to confirm the outcome before treating the operation as complete or retrying.
+    """
 
     success: bool
     transaction_hash: Optional[str] = None
@@ -1239,12 +1245,14 @@ class AdvancedEscrowClient:
             refuse_redirect(response, "settle")
             result = response.json()
 
-            if result.get("success"):
+            success = result.get("success")
+            if success:
                 return TransactionResult(
                     success=True,
                     transaction_hash=result.get("transaction"),
                 )
             else:
+                transaction = result.get("transaction")
                 # `dict.get(k, default)` does NOT fall back when the key is
                 # PRESENT and empty, and the facilitator sends `errorReason:
                 # ""` often enough that the default never fired. An empty
@@ -1254,6 +1262,13 @@ class AdvancedEscrowClient:
                 # `or` fires on empty; the last resort names what DID come back.
                 return TransactionResult(
                     success=False,
+                    transaction_hash=(
+                        transaction
+                        if success is False
+                        and isinstance(transaction, str)
+                        and re.fullmatch(r"0x[0-9a-fA-F]{64}", transaction)
+                        else None
+                    ),
                     error=(
                         _facilitator_code(result, "errorReason")
                         or result.get("errorReason")
@@ -1317,7 +1332,7 @@ class AdvancedEscrowClient:
                 :func:`~uvd_x402_sdk.escrow_signing.lifecycle_auth_from_signature`.
 
         Returns:
-            TransactionResult with the on-chain transaction hash
+            TransactionResult with the transaction hash when available.
         """
         return self._settle_via_facilitator(
             "release", payment_info, amount, lifecycle_signer, lifecycle_auth
@@ -1353,7 +1368,7 @@ class AdvancedEscrowClient:
                 :func:`~uvd_x402_sdk.escrow_signing.lifecycle_auth_from_signature`.
 
         Returns:
-            TransactionResult with the on-chain transaction hash
+            TransactionResult with the transaction hash when available.
         """
         return self._settle_via_facilitator(
             "refundInEscrow", payment_info, amount, lifecycle_signer, lifecycle_auth

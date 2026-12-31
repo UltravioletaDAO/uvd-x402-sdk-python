@@ -6,7 +6,6 @@ failure scenarios in the payment flow.
 """
 
 import json
-import re
 from decimal import Decimal
 from typing import Optional, List, Dict, Any, Iterator
 
@@ -399,10 +398,6 @@ SETTLE_MAY_HAVE_SENT_ERRORS = frozenset(
     }
 )
 
-#: The `` (ref: <uuid>)`` x402-rs appends to an opaque ``error`` token.
-_REF_SUFFIX = re.compile(r"\s*\(ref: [^)]*\)\s*$")
-
-
 #: The spellings the facilitator uses for a transaction hash, across endpoints
 #: and error paths. The SUCCESS path of ``settle()`` already read three of
 #: these; the ERROR path read one — the same defect with the consequences
@@ -410,8 +405,22 @@ _REF_SUFFIX = re.compile(r"\s*\(ref: [^)]*\)\s*$")
 _TX_HASH_KEYS = ("txHash", "tx_hash", "transaction_hash")
 
 
+def _strip_reference_suffix(value: str) -> str:
+    """Remove a terminal ``(ref: ...)`` suffix, including adjacent whitespace."""
+    end = len(value.rstrip())
+    if value.endswith(")", 0, end):
+        # The suffix can contain any character except a closing parenthesis.
+        # Search once after the previous close, keeping the leftmost opener
+        # in that window just as the original substitution did.
+        previous_close = value.rfind(")", 0, end - 1)
+        suffix = value.find("(ref: ", previous_close + 1, end - 1)
+        if suffix != -1:
+            return value[:suffix].rstrip()
+    return value
+
+
 def _code_token(value: str) -> str:
-    return _REF_SUFFIX.sub("", value.strip()).strip().lower()
+    return _strip_reference_suffix(value).strip().lower()
 
 
 def _facilitator_codes(body: Any) -> Iterator[str]:
@@ -610,7 +619,7 @@ class FacilitatorError(X402Error):
         "May be on chain" is read first and wins: a body that says both is
         treated as the one that can cost a second payment.
         """
-        token = _REF_SUFFIX.sub("", fields.get("error_code") or "")
+        token = _strip_reference_suffix(fields.get("error_code") or "")
         reason = reason if reason is not None else fields.get("reason")
         if (
             fields.get("retryable") is False

@@ -2949,6 +2949,11 @@ tx = client.release_via_facilitator(
 )
 ```
 
+Check `tx.success` to determine the outcome. For a release or refund through
+the facilitator, a `transaction_hash` with `success=False` means the facilitator
+reported a submission. Use that hash to check the on-chain receipt before
+treating the operation as complete or retrying it.
+
 Or build the block yourself and attach it to any request:
 
 ```python

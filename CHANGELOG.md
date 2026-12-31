@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.118.3] - 2026-12-31
+
+- Failed escrow releases and refunds through the facilitator now retain a valid EVM transaction hash. A hash with `success=False` identifies a reported submission for receipt reconciliation.
+- Strip facilitator error reference suffixes in linear time, preserving how error codes are read.
+
 ## [0.118.2] - 2026-12-29
 
 - The SDK reads facilitator payment codes with a reference suffix and across error fields. A transaction or evidence of a submitted payment stops automatic settlement retries.

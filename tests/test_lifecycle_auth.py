@@ -501,7 +501,7 @@ class _FakeResponse:
         return self._body
 
 
-def _cliente_falso(monkeypatch, capturado: list):
+def _cliente_falso(monkeypatch, capturado: list, *, response=None):
     """Un AdvancedEscrowClient sin cadena ni red: solo la construccion del
     payload, que es lo unico que este cambio toca."""
     web3 = pytest.importorskip("web3")  # noqa: F841
@@ -519,6 +519,8 @@ def _cliente_falso(monkeypatch, capturado: list):
 
     def _post(url, json=None, timeout=None):
         capturado.append(json)
+        if response is not None:
+            return response
         return _FakeResponse({"success": True, "transaction": "0x" + "ff" * 32})
 
     monkeypatch.setattr(ae.httpx, "post", _post)
@@ -552,8 +554,76 @@ def test_sin_firmante_el_payload_no_trae_lifecycleAuth(monkeypatch):
     resultado = cliente.release_via_facilitator(_payment_info_dataclass())
 
     assert resultado.success is True
+    assert resultado.transaction_hash == "0x" + "ff" * 32
     assert "lifecycleAuth" not in capturado[0]["payload"]
     assert set(capturado[0]["payload"]) == {"paymentInfo", "payer", "amount"}
+
+
+@pytest.mark.parametrize("method,action", [
+    ("release_via_facilitator", "release"),
+    ("refund_via_facilitator", "refundInEscrow"),
+])
+@pytest.mark.parametrize("status", [200, 502])
+def test_failed_escrow_keeps_hash_without_reporting_success(monkeypatch, method, action, status):
+    transaction = "0x" + "aB" * 32
+    reason = "settlement_unconfirmed (ref: sample)"
+    response = _FakeResponse({"success": False, "transaction": transaction, "errorReason": reason})
+    response.status_code = status
+    requests = []
+    client = _cliente_falso(monkeypatch, requests, response=response)
+
+    result = getattr(client, method)(_payment_info_dataclass())
+
+    assert [request["action"] for request in requests] == [action]
+    assert result.success is False
+    assert result.error == reason
+    assert result.transaction_hash == transaction
+
+
+@pytest.mark.parametrize("fields", [
+    pytest.param({}, id="missing"),
+    pytest.param({"transaction": None}, id="null"),
+    pytest.param({"transaction": ""}, id="empty"),
+    pytest.param({"transaction": "0x"}, id="prefix-only"),
+    pytest.param({"transaction": False}, id="boolean"),
+    pytest.param({"transaction": 123}, id="number"),
+    pytest.param({"transaction": {"hash": "0x" + "ab" * 32}}, id="object"),
+    pytest.param({"transaction": []}, id="array"),
+    pytest.param({"transaction": "ab" * 32}, id="no-prefix"),
+    pytest.param({"transaction": "0X" + "AB" * 32}, id="uppercase-prefix"),
+    pytest.param({"transaction": "0x" + "f" * 63}, id="short"),
+    pytest.param({"transaction": "0x" + "f" * 65}, id="long"),
+    pytest.param({"transaction": "0x" + "g" * 64}, id="non-hex"),
+    pytest.param({"transaction": "0x" + "１" * 64}, id="unicode"),
+    pytest.param({"transaction": " 0x" + "ab" * 32}, id="leading-space"),
+    pytest.param({"transaction": "0x" + "ab" * 32 + "\n"}, id="trailing-newline"),
+    pytest.param({"txHash": "0x" + "ab" * 32}, id="different-field"),
+])
+def test_failed_escrow_rejects_invalid_hash_without_changing_error(monkeypatch, fields):
+    response = _FakeResponse({"success": False, "errorReason": "", "error": "refused", **fields})
+    client = _cliente_falso(monkeypatch, [], response=response)
+
+    result = client.release_via_facilitator(_payment_info_dataclass())
+
+    assert result.success is False
+    assert result.error == "refused"
+    assert result.transaction_hash is None
+
+
+@pytest.mark.parametrize("fields", [
+    pytest.param({}, id="missing"),
+    pytest.param({"success": None}, id="null"),
+    pytest.param({"success": 0}, id="zero"),
+])
+def test_escrow_keeps_failed_hash_only_for_explicit_false(monkeypatch, fields):
+    response = _FakeResponse({"transaction": "0x" + "ab" * 32, **fields})
+    client = _cliente_falso(monkeypatch, [], response=response)
+
+    result = client.refund_via_facilitator(_payment_info_dataclass())
+
+    assert result.success is False
+    assert result.error.startswith("refundInEscrow refused with no reason")
+    assert result.transaction_hash is None
 
 
 def test_con_firmante_el_payload_trae_la_orden_sobre_el_mismo_paymentInfo(
